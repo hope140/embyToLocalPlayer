@@ -340,3 +340,140 @@ test('file name metadata is inserted as text nodes', () => {
     assert.equal(element.children[2].nodeType, 3);
     assert.equal(element.children[2].nodeValue.startsWith('<svg'), true);
 });
+
+function loadPlaybackInfo({
+    server = 'emby', currentUserId = 'current-test-user', savedUserId = 'saved-test-user',
+    hasUserGetter = true, webPlayer = false, itemType = 'Movie',
+    failProbe = false, pendingMetadataChange = false,
+} = {}) {
+    const lookup = extract('    async function apiClientGetWithCache', '    async function deailWithItemInfo');
+    const interception = extract('    unsafeWindow.fetch = async', '    function initXMLHttpRequest');
+    const effects = [];
+    const requests = [];
+    const calls = [];
+    const { logger, calls: logs } = loadLogger();
+    const unsafeWindow = {};
+    const ApiClient = {
+        _serverInfo: { UserId: savedUserId },
+        _deviceName: 'embyToLocalPlayer',
+        getItem: async () => ({ Type: itemType }),
+        async getPlaybackInfo(...args) {
+            calls.push(args);
+            const [itemId, options, profile] = args;
+            // Match the bundled Emby API: options lead the query; the profile is in the body.
+            const query = new URLSearchParams(options);
+            query.append('reqformat', 'json');
+            const url = 'https://example.test/emby/Items/' + itemId + '/PlaybackInfo?' + query;
+            const response = await unsafeWindow.fetch(url, {
+                method: 'POST', headers: { 'Content-Type': 'text/plain' },
+                body: JSON.stringify({ DeviceProfile: profile }),
+            });
+            if (!response.ok) throw new Error('PlaybackInfo failed: ' + url);
+            return response.json();
+        },
+    };
+    if (hasUserGetter) ApiClient.getCurrentUserId = () => currentUserId;
+    const originFetch = async (input, options) => {
+        const url = new URL(typeof input === 'string' ? input : input.url);
+        requests.push({ url, options });
+        return new Response(JSON.stringify({ MediaSources: [{ Path: '/movies/test.strm', RunTimeTicks: 20 }] }), {
+            status: failProbe && !url.searchParams.has('IsPlayback') ? 500 : 200,
+        });
+    };
+
+    const probe = vm.runInNewContext(`(() => {
+        let serverName = server;
+        let metadataMayChange = pendingMetadataChange, episodesInfoCache = [], playlistInfoCache = null;
+        const resumePlaybackCache = {}, allPlaybackCache = {}, resumeItemDataCache = {}, allItemDataCache = {};
+        const localStorage = { getItem: () => (webPlayer ? 'true' : null) };
+        const etlpStorageKeys = { webPlayerEnable: 'webPlayerEnable' };
+        const episodesInfoRe = /(?!)/, metadataChangeRe = /(?!)/, itemInfoRe = /\\/Items\\/(\\w+)\\?/;
+        const config = { disableForLiveTv: true }, GM_info = {}, navigator = { userAgent: 'test' };
+        const console = { time() {}, timeEnd() {} };
+        const makeItemIdCorrect = id => id;
+        const playNotifiy = () => effects.push('notice');
+        const embyToLocalPlayer = () => effects.push('external playback');
+        const addFileNameElement = () => effects.push('DOM file name');
+        const addOpenFolderElement = () => effects.push('DOM open folder');
+        const cloneAndCacheFetch = () => effects.push('interceptor cache');
+        const cleanOptionalCache = () => effects.push('invalidate cache');
+        const removeErrorWindowsMultiTimes = () => effects.push('error fallback');
+        ${lookup}
+        ${interception}
+        return itemId => getPlaybackWithCace(itemId, true);
+    })()`, { server, pendingMetadataChange, webPlayer, ApiClient, unsafeWindow, originFetch, effects, logger });
+
+    const native = (isPlayback) => {
+        const url = new URL('https://example.test/emby/Items/42/PlaybackInfo?UserId=native-test-user');
+        if (isPlayback !== undefined) url.searchParams.set('IsPlayback', String(isPlayback));
+        return unsafeWindow.fetch(new Request(url, { method: 'POST' }));
+    };
+    return { probe, native, effects, requests, calls, logs };
+}
+
+test('Emby media-source lookup sends only the current user and avoids fetch interception effects', async () => {
+    for (const scenario of [
+        { options: { pendingMetadataChange: true }, expected: 'current-test-user' },
+        { options: { hasUserGetter: false }, expected: 'saved-test-user' },
+        { options: { currentUserId: '' }, expected: 'saved-test-user' },
+    ]) {
+        const { probe, effects, requests, calls, logs } = loadPlaybackInfo(scenario.options);
+        assert.equal((await probe('42')).MediaSources[0].Path, '/movies/test.strm');
+        assert.equal(calls.length, 1);
+        assert.deepEqual(Object.keys(calls[0][1]), ['UserId']);
+        assert.equal(calls[0].length, 2);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].url.searchParams.get('UserId'), scenario.expected);
+        assert.equal(requests[0].url.searchParams.has('IsPlayback'), false);
+        assert.equal(requests[0].options.body, '{}');
+        assert.deepEqual(effects, scenario.options.pendingMetadataChange ? ['invalidate cache'] : []);
+        assert.equal(stringifyCalls(logs).includes(scenario.expected), false);
+    }
+});
+
+test('unknown Emby user and Jellyfin keep their original PlaybackInfo call shape', async () => {
+    for (const scenarios of [{ currentUserId: null, savedUserId: null }, { server: 'jellyfin' }]) {
+        const { probe, requests, calls, effects } = loadPlaybackInfo(scenarios);
+        await probe('42');
+        assert.deepEqual(calls, [['42']]);
+        assert.equal(requests.length, 1);
+        assert.equal(requests[0].url.searchParams.has('UserId'), false);
+        assert.deepEqual(effects, []);
+    }
+    const jellyfin = loadPlaybackInfo({ server: 'jellyfin' });
+    assert.equal((await jellyfin.native()).status, 200);
+    assert.deepEqual(jellyfin.effects, ['DOM file name', 'DOM open folder', 'interceptor cache']);
+});
+
+test('native playback triggers ETLP once; native peek and browser playback stay on Emby Web', async () => {
+    const external = loadPlaybackInfo();
+    assert.equal(await external.native(true), undefined);
+    assert.deepEqual(external.effects, ['notice', 'external playback']);
+    assert.equal(external.requests.length, 1);
+    assert.equal(external.requests[0].url.searchParams.get('UserId'), 'current-test-user');
+
+    for (const [enabled, isPlayback] of [[false, false], [true, true]]) {
+        const browser = loadPlaybackInfo({ webPlayer: enabled });
+        assert.equal((await browser.native(isPlayback)).status, 200);
+        assert.equal(browser.requests.length, 1);
+        assert.equal(browser.requests[0].url.searchParams.get('IsPlayback'), String(isPlayback));
+        assert.deepEqual(browser.calls, []);
+        assert.deepEqual(browser.effects, ['DOM file name', 'DOM open folder', 'interceptor cache']);
+    }
+});
+
+test('live TV still falls through to native playback and failed probes preserve existing error handling', async () => {
+    const liveTv = loadPlaybackInfo({ itemType: 'TvChannel' });
+    assert.equal((await liveTv.native(true)).status, 200);
+    assert.equal(liveTv.requests.length, 2);
+    assert.equal(liveTv.requests[1].url.searchParams.get('IsPlayback'), 'true');
+    assert.deepEqual(liveTv.effects, []);
+
+    const failure = loadPlaybackInfo({ failProbe: true });
+    assert.equal(await failure.native(true), undefined);
+    assert.equal(failure.requests.length, 1);
+    assert.deepEqual(failure.effects, ['error fallback']);
+    const output = stringifyCalls(failure.logs);
+    assert.match(output, /PlaybackInfo failed/);
+    assert.doesNotMatch(output, /current-test-user|native-test-user/);
+});

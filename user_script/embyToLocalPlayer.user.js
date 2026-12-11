@@ -3,7 +3,7 @@
 // @name:zh-CN   embyToLocalPlayer
 // @name:en      embyToLocalPlayer
 // @namespace    https://github.com/hope140/embyToLocalPlayer
-// @version      2026.09.12
+// @version      2026.12.12
 // @updateURL    https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js
 // @homepageURL  https://github.com/hope140/embyToLocalPlayer/tree/beta
@@ -93,6 +93,7 @@
             'proxyauthorization',
             'cookie',
             'setcookie',
+            'userid',
             'xembytoken',
             'xplextoken',
         ].includes(normalized)) {
@@ -104,14 +105,14 @@
         return normalized.includes('secret') || normalized.includes('credential');
     }
 
-    const sensitiveLogAssignment = /((?:api[\s_.-]*key|access[\s_.-]*token|x[\s_.-]*(?:emby|plex)[\s_.-]*token|proxy[\s_.-]*authorization|authorization|cookie|set[\s_.-]*cookie|password|token|session(?:[\s_.-]*(?:id|token|key|secret|auth|credential|password|cookie))?)[ \t]*(?:[:=]|%3a|%3d)[ \t]*)(?:bearer[ \t]+)?([^&;,\s]+)/gi;
+    const sensitiveLogAssignment = /((?:api[\s_.-]*key|access[\s_.-]*token|x[\s_.-]*(?:emby|plex)[\s_.-]*token|proxy[\s_.-]*authorization|authorization|cookie|set[\s_.-]*cookie|password|user[\s_.-]*id|token|session(?:[\s_.-]*(?:id|token|key|secret|auth|credential|password|cookie))?)[ \t]*(?:[:=]|%3a|%3d)[ \t]*)(?:bearer[ \t]+)?([^&;,\s]+)/gi;
 
     function redactLogAssignments(text) {
         return text.replace(sensitiveLogAssignment, '$1' + LOG_REDACTED);
     }
 
     function containsSensitiveLogText(text) {
-        return /(?:api[\s_.-]*key|access[\s_.-]*token|x[\s_.-]*(?:emby|plex)[\s_.-]*token|authorization|cookie|password|token|session)/i.test(text);
+        return /(?:api[\s_.-]*key|access[\s_.-]*token|x[\s_.-]*(?:emby|plex)[\s_.-]*token|authorization|cookie|password|user[\s_.-]*id|token|session)/i.test(text);
     }
 
     function redactLogUrl(urlText, depth) {
@@ -740,9 +741,13 @@
         logger.info(`${forceRefresh ? 'REFRESH' : 'MISS'} ${funName} itemId=${itemId}`)
         let resInfo;
         switch (funName) {
-            case 'getPlaybackInfo':
-                resInfo = await ApiClient.getPlaybackInfo(itemId);
+            case 'getPlaybackInfo': {
+                const userId = serverName === 'emby' ? (ApiClient.getCurrentUserId?.() || ApiClient._serverInfo?.UserId) : null;
+                resInfo = userId
+                    ? await ApiClient.getPlaybackInfo(itemId, { UserId: userId })
+                    : await ApiClient.getPlaybackInfo(itemId);
                 break;
+            }
             case 'getItem':
                 resInfo = await ApiClient.getItem(ApiClient._serverInfo.UserId, itemId);
                 break;
@@ -1099,7 +1104,8 @@
             return resp;
         }
         try {
-            if (urlStr.indexOf('/PlaybackInfo?UserId') != -1) {
+            // ETLP's own Emby query omits IsPlayback; only intercept the browser's playback requests here.
+            if (urlStr.indexOf('/PlaybackInfo?UserId') != -1 && (serverName !== 'emby' || /[?&]IsPlayback=/.test(urlStr))) {
                 if (urlStr.indexOf('IsPlayback=true') != -1 && localStorage.getItem(etlpStorageKeys.webPlayerEnable) != 'true') {
                     let dealRes = await dealWithPlaybackInfo(input, urlStr, options);
                     if (dealRes && dealRes != 'disableForLiveTv') { return; }
