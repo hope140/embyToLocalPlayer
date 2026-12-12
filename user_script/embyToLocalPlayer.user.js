@@ -3,7 +3,7 @@
 // @name:zh-CN   embyToLocalPlayer
 // @name:en      embyToLocalPlayer
 // @namespace    https://github.com/hope140/embyToLocalPlayer
-// @version      2026.12.12
+// @version      2026.12.12.1
 // @updateURL    https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js
 // @homepageURL  https://github.com/hope140/embyToLocalPlayer/tree/beta
@@ -744,7 +744,7 @@
             case 'getPlaybackInfo': {
                 const userId = serverName === 'emby' ? (ApiClient.getCurrentUserId?.() || ApiClient._serverInfo?.UserId) : null;
                 resInfo = userId
-                    ? await ApiClient.getPlaybackInfo(itemId, { UserId: userId })
+                    ? await ApiClient.getPlaybackInfo(itemId, { UserId: userId, IsPlayback: false })
                     : await ApiClient.getPlaybackInfo(itemId);
                 break;
             }
@@ -1104,8 +1104,10 @@
             return resp;
         }
         try {
-            // ETLP's own Emby query omits IsPlayback; only intercept the browser's playback requests here.
-            if (urlStr.indexOf('/PlaybackInfo?UserId') != -1 && (serverName !== 'emby' || /[?&]IsPlayback=/.test(urlStr))) {
+            // The browser includes StartTimeTicks for its metadata requests; ETLP's probe does not.
+            const nativeEmbyPlaybackInfo = /[?&]IsPlayback=true(?:&|$)/.test(urlStr)
+                || (/[?&]IsPlayback=false(?:&|$)/.test(urlStr) && /[?&]StartTimeTicks=/.test(urlStr));
+            if (urlStr.indexOf('/PlaybackInfo?UserId') != -1 && (serverName !== 'emby' || nativeEmbyPlaybackInfo)) {
                 if (urlStr.indexOf('IsPlayback=true') != -1 && localStorage.getItem(etlpStorageKeys.webPlayerEnable) != 'true') {
                     let dealRes = await dealWithPlaybackInfo(input, urlStr, options);
                     if (dealRes && dealRes != 'disableForLiveTv') { return; }

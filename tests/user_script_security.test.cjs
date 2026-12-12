@@ -375,10 +375,15 @@ function loadPlaybackInfo({
     if (hasUserGetter) ApiClient.getCurrentUserId = () => currentUserId;
     const originFetch = async (input, options) => {
         const url = new URL(typeof input === 'string' ? input : input.url);
-        requests.push({ url, options });
-        return new Response(JSON.stringify({ MediaSources: [{ Path: '/movies/test.strm', RunTimeTicks: 20 }] }), {
-            status: failProbe && !url.searchParams.has('IsPlayback') ? 500 : 200,
-        });
+        const mode = url.searchParams.get('IsPlayback');
+        const embyProbe = server === 'emby' && mode !== 'true' && !url.searchParams.has('StartTimeTicks');
+        // In Emby 4.11.0.21 the bare probe defaults to playback and returns 500 for these files.
+        const status = embyProbe && (mode !== 'false' || failProbe) ? 500 : 200;
+        requests.push({ url, options, status });
+        return new Response(JSON.stringify({
+            MediaSources: [{ Path: '/movies/test.strm', RunTimeTicks: 20 }],
+            PlaySessionId: 'test-session',
+        }), { status });
     };
 
     const probe = vm.runInNewContext(`(() => {
@@ -403,28 +408,36 @@ function loadPlaybackInfo({
         return itemId => getPlaybackWithCace(itemId, true);
     })()`, { server, pendingMetadataChange, webPlayer, ApiClient, unsafeWindow, originFetch, effects, logger });
 
-    const native = (isPlayback) => {
+    const native = (isPlayback, includeStartTime = true) => {
         const url = new URL('https://example.test/emby/Items/42/PlaybackInfo?UserId=native-test-user');
         if (isPlayback !== undefined) url.searchParams.set('IsPlayback', String(isPlayback));
+        if (isPlayback !== undefined && includeStartTime) url.searchParams.set('StartTimeTicks', '0');
         return unsafeWindow.fetch(new Request(url, { method: 'POST' }));
     };
-    return { probe, native, effects, requests, calls, logs };
+    return { probe, getPlaybackInfo: ApiClient.getPlaybackInfo, native, effects, requests, calls, logs };
 }
 
-test('Emby media-source lookup sends only the current user and avoids fetch interception effects', async () => {
+test('Emby media-source lookup sends the current user and explicit metadata mode, without interception effects', async () => {
+    const oldShape = loadPlaybackInfo();
+    await assert.rejects(oldShape.getPlaybackInfo('42', { UserId: 'current-test-user' }), /PlaybackInfo failed/);
+    assert.equal(oldShape.requests[0].status, 500);
     for (const scenario of [
         { options: { pendingMetadataChange: true }, expected: 'current-test-user' },
         { options: { hasUserGetter: false }, expected: 'saved-test-user' },
         { options: { currentUserId: '' }, expected: 'saved-test-user' },
     ]) {
         const { probe, effects, requests, calls, logs } = loadPlaybackInfo(scenario.options);
-        assert.equal((await probe('42')).MediaSources[0].Path, '/movies/test.strm');
+        const result = await probe('42');
+        assert.equal(result.MediaSources[0].Path, '/movies/test.strm');
+        assert.equal(result.PlaySessionId, 'test-session');
         assert.equal(calls.length, 1);
-        assert.deepEqual(Object.keys(calls[0][1]), ['UserId']);
+        assert.deepEqual(Object.keys(calls[0][1]), ['UserId', 'IsPlayback']);
         assert.equal(calls[0].length, 2);
         assert.equal(requests.length, 1);
+        assert.equal(requests[0].status, 200);
         assert.equal(requests[0].url.searchParams.get('UserId'), scenario.expected);
-        assert.equal(requests[0].url.searchParams.has('IsPlayback'), false);
+        assert.equal(requests[0].url.searchParams.get('IsPlayback'), 'false');
+        assert.equal(requests[0].url.searchParams.has('StartTimeTicks'), false);
         assert.equal(requests[0].options.body, '{}');
         assert.deepEqual(effects, scenario.options.pendingMetadataChange ? ['invalidate cache'] : []);
         assert.equal(stringifyCalls(logs).includes(scenario.expected), false);
@@ -434,7 +447,11 @@ test('Emby media-source lookup sends only the current user and avoids fetch inte
 test('unknown Emby user and Jellyfin keep their original PlaybackInfo call shape', async () => {
     for (const scenarios of [{ currentUserId: null, savedUserId: null }, { server: 'jellyfin' }]) {
         const { probe, requests, calls, effects } = loadPlaybackInfo(scenarios);
-        await probe('42');
+        if (scenarios.server === 'jellyfin') {
+            await probe('42');
+        } else {
+            await assert.rejects(probe('42'), /PlaybackInfo failed/);
+        }
         assert.deepEqual(calls, [['42']]);
         assert.equal(requests.length, 1);
         assert.equal(requests[0].url.searchParams.has('UserId'), false);
@@ -447,7 +464,7 @@ test('unknown Emby user and Jellyfin keep their original PlaybackInfo call shape
 
 test('native playback triggers ETLP once; native peek and browser playback stay on Emby Web', async () => {
     const external = loadPlaybackInfo();
-    assert.equal(await external.native(true), undefined);
+    assert.equal(await external.native(true, false), undefined);
     assert.deepEqual(external.effects, ['notice', 'external playback']);
     assert.equal(external.requests.length, 1);
     assert.equal(external.requests[0].url.searchParams.get('UserId'), 'current-test-user');
@@ -457,6 +474,7 @@ test('native playback triggers ETLP once; native peek and browser playback stay 
         assert.equal((await browser.native(isPlayback)).status, 200);
         assert.equal(browser.requests.length, 1);
         assert.equal(browser.requests[0].url.searchParams.get('IsPlayback'), String(isPlayback));
+        assert.equal(browser.requests[0].url.searchParams.get('StartTimeTicks'), '0');
         assert.deepEqual(browser.calls, []);
         assert.deepEqual(browser.effects, ['DOM file name', 'DOM open folder', 'interceptor cache']);
     }
