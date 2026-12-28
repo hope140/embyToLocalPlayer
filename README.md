@@ -142,7 +142,7 @@ python3 embyToLocalPlayer.py
 1. 在 `[exe]` 将 `mpv` 或 `mpve` 指向可用的 mpv 或 mpv.net，再把 `[emby] player` 设为对应别名。示例默认选 `mpv`。播放器需要单独准备。
 2. 也可以将 mpv 放在程序目录的 `mpv_embed/mpv.exe`。ETLP 自动识别新放入的程序，选择结果只在运行时生效。路径规则 `[dev] player_by_path` 仍可指向其他 mpv 别名。
 3. 升级时保留原有 INI。若旧选择不可用，ETLP 尝试已配置的 mpv 系列程序，全部不可用时网页提示检查路径。历史下载任务不会恢复，原有媒体、下载目录及旧配置由用户保管。
-4. 本地测试应配套安装仓库里的 [用户脚本](user_script/embyToLocalPlayer.user.js)，再刷新 Emby 网页。脚本和程序完成发布后才能通过原频道取得这些改动。
+4. 使用 [2026.12.28-beta](https://github.com/hope140/embyToLocalPlayer/releases/tag/2026.12.28-beta) 时请同时更新 [beta 用户脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js) 到 `2026.12.28`，再刷新 Emby 网页。
 
 按需设置 `[playlist] prefetch_host` 和 `prefetch_percent`。默认值 `100` 关闭 HTTP 预取。匹配服务器且播放进度超过设置的百分比时，ETLP 读取下一集开头 8% 和末尾 2% 后丢弃数据。此功能会消耗流量，挂载盘预热和 STRM 字幕缓存各用自己的开关。
 
