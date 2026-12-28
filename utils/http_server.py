@@ -873,7 +873,7 @@ def start_play(data, playback_lease=None, executable=None):
             manager.stop_realtime_playing_feedback()
         if stop_sec is None:
             return
-        total_sec = data['total_sec']
+        total_sec = player_data['total_sec']
         progress_percent = stop_sec / total_sec
         if player_data.pop('_playing_feedback_started', False):
             if not realtime_playing_request_sender(

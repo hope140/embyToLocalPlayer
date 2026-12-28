@@ -1167,6 +1167,112 @@ class RemoteControlClientTests(unittest.TestCase):
             self.assertIn('License: Apache-2.0', metadata)
             self.assertIn('websocket_client-1.8.0.dist-info/LICENSE', names)
 
+    def _start_realtime(self, primary):
+        self.client._ws = self.ws
+        self.client._ws_generation = 1
+        self.client.realtime_sync.on_ws_connected(generation=1)
+        self.client.handle_message({'MessageType': 'WatchTogetherSyncWelcome', 'Data': {
+            'Accepted': True, 'IsPrimary': primary, 'Mode': 'realtime', 'RoomId': 'r',
+        }})
+        self.ws.sent.clear()
+
+    def test_switch_announces_paused_position_even_if_http_needs_retry(self):
+        self._start_realtime(True)
+        self.client.episodes_by_title = {'new': {'item_id': '2', 'media_source_id': 'src-2'}}
+        self.client.publish_snapshot({'position_sec': 31, 'is_paused': False, 'media_title': 'old'})
+        snap = {'position_sec': 52, 'is_paused': True, 'media_title': 'new'}
+        with mock.patch.object(self.api, 'report_playing', side_effect=RuntimeError('offline')):
+            self.assertFalse(self.client.publish_snapshot(snap))
+        self.assertTrue(self.client.publish_snapshot(snap))
+        self.assertEqual(len(self.ws.sent), 1)
+        self.assertEqual(self.ws.sent[0]['MessageType'], 'WatchTogetherSyncSwitchItem')
+        data = json.loads(self.ws.sent[0]['Data'])
+        self.assertEqual((data['itemId'], data['mediaSourceId'], data['startPositionMs'], data['isPaused']),
+                         ('2', 'src-2', 52000, True))
+        self.assertEqual(self.api.reports[-1][0], 'playing')
+
+    def _switch_fixture(self, *, append=False, loaded=True):
+        self.client._single_playback = False
+        self.client.episodes_by_title = {
+            'other': {'item_id': '2', 'media_source_id': 's1', 'media_path': 'other.mkv'},
+            'match': {'item_id': '2', 'media_source_id': 's2', 'media_path': 'target.mkv'},
+        }
+        rows = [{'filename': 'first.mkv'}, {'filename': 'other.mkv'}]
+        self.player.mpv_playlist_titles = ['first', 'other']
+        if not append:
+            rows.append({'filename': 'target.mkv'})
+            self.player.mpv_playlist_titles.append('match')
+        props = {'playlist-current-pos': 0, 'path': 'first.mkv', 'media-title': 'first'}
+        original = self.player.command
+
+        def command(*args):
+            if args == ('get_property', 'playlist'):
+                return list(rows)
+            if args == ('get_property', 'command-list'):
+                return [{'name': 'loadfile', 'args': [{'name': 'index'}]}]
+            if args[0] == 'loadfile':
+                rows.append({'filename': args[1]})
+            if args[:2] == ('set_property', 'playlist-pos'):
+                props['playlist-current-pos'] = args[2]
+                if loaded:
+                    props.update({'path': rows[args[2]]['filename'], 'media-title': 'match'})
+            if args[0] == 'get_property' and args[1] in props:
+                return props[args[1]]
+            return original(*args)
+
+        self.player.command = command
+        self._start_realtime(False)
+        return {'MessageType': 'WatchTogetherSyncSwitchItem', 'Data': {
+            'RoomId': 'r', 'ItemId': '2', 'MediaSourceId': 's2', 'StartPositionMs': 52000, 'IsPaused': True,
+        }}
+
+    def test_remote_switch_exact_source_keeps_queue_and_confirms_loaded_state(self):
+        self.assertTrue(self.client.handle_message(self._switch_fixture()))
+        self.assertIn(('set_property', 'playlist-pos', 2), self.player.commands)
+        self.assertFalse(any(c[0] == 'loadfile' for c in self.player.commands))
+        self.assertEqual(self.ws.sent[-1]['MessageType'], 'WatchTogetherSyncHello')
+        hello = json.loads(self.ws.sent[-1]['Data'])
+        self.assertEqual((hello['mediaSourceId'], hello['positionMs'], hello['isPaused']), ('s2', 52000, True))
+        self.assertTrue(self.client._report_snapshot())
+        self.assertEqual((self.api.item_id, self.api.media_source_id), ('2', 's2'))
+        self.assertEqual(self.api.reports[-1][0], 'playing')
+
+    def test_remote_switch_appends_outside_window_without_replacing_queue(self):
+        self.assertTrue(self.client.handle_message(self._switch_fixture(append=True)))
+        loads = [cmd for cmd in self.player.commands if cmd[0] == 'loadfile']
+        self.assertEqual(len(loads), 1)
+        self.assertEqual(loads[0][1:4], ('target.mkv', 'append', '-1'))
+        self.assertEqual(self.player.mpv_playlist_titles, ['first', 'other', 'match'])
+
+    def test_switch_resolves_requested_source_only_and_preserves_server_prefix(self):
+        from urllib.parse import parse_qs, urlsplit
+
+        self.api.http_base_url = 'https://example.test/media/emby'
+        self.api.api_key = 'fixture'
+        self.api.user_id = 'viewer'
+        self.api._request = mock.Mock(return_value={'MediaSources': [
+            {'Id': 's1', 'Container': 'mp4'}, {'Id': 's2', 'Container': 'mkv', 'RunTimeTicks': 600000000},
+        ]})
+        self.assertIsNone(self.client._resolve_switch_episode('ep', 'missing'))
+        self.assertIsNone(self.client._resolve_switch_episode('ep', ''))
+        row = self.client._resolve_switch_episode('ep', 's2')
+        url = urlsplit(row['media_path'])
+        self.assertEqual(url.path, '/media/emby/videos/ep/stream.mkv')
+        self.assertEqual(parse_qs(url.query)['MediaSourceId'], ['s2'])
+        self.assertEqual(row['total_sec'], 60)
+        self.api._request.assert_called_with('Items/ep/PlaybackInfo',
+                                             params={'IsPlayback': 'false', 'UserId': 'viewer'}, timeout=5)
+
+    def test_switch_does_not_announce_unloaded_or_missing_source(self):
+        message = self._switch_fixture(loaded=False)
+        clock = mock.Mock()
+        clock.monotonic.side_effect = [100, 101, 111]
+        with mock.patch('utils.remote_control_client.time', clock):
+            self.assertFalse(self.client.handle_message(message))
+        self.assertEqual(self.api.item_id, 'item-1')
+        self.assertFalse(any(f['MessageType'] == 'WatchTogetherSyncHello' for f in self.ws.sent))
+        self.assertIsNone(self.client._resolve_switch_episode('2', 'unavailable'))
+
     def test_media_title_change_switches_reported_item(self):
         client = RemoteControlClient(
             {'server': 'emby', 'remote_control_enabled': True},

@@ -1,13 +1,6 @@
 # 跨项目可复用经验（ETLP）
 
-本文是从本机未跟踪的 `文档/` 目录读取另一项目 Codex 文档后，结合当前 ETLP
-代码和测试整理出的摘要。它只沉淀能帮助 ETLP 维护的规则，不改变当前 beta/stable
-分支的功能范围、发布方式或配置语义。
-
-原始资料主要包括另一项目的 `AGENTS.md`、`docs/architecture.md`、
-`docs/lessons-learned.md`、`docs/technical.md`、`docs/pr-stack-workflow.md` 和
-`docs/versioning.md`。`文档/LOCAL_OPERATIONS.md`、`文档/.codex/` 以及其中的
-部署拓扑、代理配置和本机信息不迁移到 ETLP。
+本文汇总对 ETLP 仍有用的跨项目维护经验。当前功能见[架构](architecture.md)和[使用手册](../FUNCTIONS.md)。涉及历史差异时按本仓库对应版本的源代码、测试和发布记录核对。
 
 ## 1. 知识沉淀规则
 
@@ -21,12 +14,12 @@
 
 ### 2.1 先解析和校验请求，再创建播放线程
 
-HTTP handler 必须先把 Emby/Plex 请求解析成完整播放数据，再把解析后的对象传给
+HTTP handler 必须先把 Emby 请求解析成完整播放数据，再把解析后的对象传给
 `start_play`。不能把原始 payload 直接交给后台线程，否则缺失 `file_path` 等字段
 时，错误会延迟到线程中才暴露，且请求响应可能已经返回成功。
 
 当前证据：`utils/http_server.py` 的 `_dispatch_post`、
-`tests/test_http_server_security.py::test_emby_and_plex_threads_use_parsed_payload`。
+`tests/test_http_server_security.py::test_emby_thread_uses_parsed_payload`。
 
 ### 2.2 外部命令必须绑定当前播放身份
 
@@ -49,11 +42,9 @@ HTTP handler 必须先把 Emby/Plex 请求解析成完整播放数据，再把�
 ### 2.4 本地 HTTP 服务必须保持窄边界
 
 - 默认监听回环地址；绑定非回环地址时，至少要求 32 个字符的 `http_server_token`。
-- 本地 POST 路由使用精确 allowlist，并要求 `X-ETLP-Protocol: 1`；非回环稀疏文件动作使用 `Authorization: Bearer`。
-- JSON 请求必须是 `application/json`，有明确的 `Content-Length`，请求体不超过当前 1 MiB 上限。
-- 稀疏文件只允许普通文件名、正整数大小，并确认目标仍在 cache 目录内。
-- 媒体转发只接受 `file_path`、`expires`、`sig` 组成的短期 HMAC URL 和允许的媒体后缀；日志不得记录完整查询串、token、Cookie 或敏感路径。
-- 这套接口是本机播放辅助接口，不应被描述或扩展成公网媒体服务或通用远程 API。
+- 只接收回环 POST 请求，路径与协议头必须匹配。请求体使用 `application/json` 并声明 `Content-Length`，上限为 1 MiB。
+- 媒体请求只使用短期 CD2 地址。按来源、客户端绑定与映射边界处理重连和回退。日志与对外材料需遮盖敏感信息。
+- 已移除的下载、稀疏文件与旧文件转发接口返回 404。接口清单见[本地 HTTP 接口](architecture.md#local-http)。
 
 当前证据：`utils/http_server.py`、`utils/http_security.py`、
 `tests/test_http_server_security.py`。
@@ -61,7 +52,7 @@ HTTP handler 必须先把 Emby/Plex 请求解析成完整播放数据，再把�
 ### 2.5 可选能力和慢存储必须失败可降级
 
 - `websocket-client` 是远程控制的可选依赖。系统导入失败时才尝试加载 `third_party` 中的 wheel，并先校验固定 SHA-256；wheel 缺失、损坏或导入失败时只禁用远程控制，不启动控制线程，也不影响普通播放。
-- STRM 本地预热使用 daemon 线程和配置的超时；超时或读取失败只记录日志，不改变原有路径判断，也不阻塞播放启动。
+- STRM 本地预热使用 daemon 线程和配置的超时；在设定的等待时间内尝试读取。超时或失败时保留原有路径判断并继续启动。
 - 修改这些路径时，至少覆盖“依赖缺失/哈希不匹配/导入失败”“预热超时/读取失败”“普通播放仍可启动”三类结果。
 
 当前证据：`utils/remote_control_client.py`、`utils/tools.py`、
@@ -72,12 +63,8 @@ HTTP handler 必须先把 Emby/Plex 请求解析成完整播放数据，再把�
 
 - beta/stable 打包先清理旧 staging，再生成对应频道的可运行 ZIP 和单独的 `.sha256`
   sidecar；发布包不得带入 `__pycache__`、`.pyc/.pyo` 或运行时生成的 wheel cache。
-- 更新器先查询 GitHub Releases API，再严格解析只对应当前频道固定包名的 checksum，
-  然后下载到 `.part` 文件；哈希不匹配或下载异常时删除临时文件、保留旧包，验证成功
-  后才原子替换。不能用 GitHub 的单一 Latest 下载入口让 beta/stable 互相串包。
-- 旧版 beta 更新器仍固定请求单一 Latest 下的 beta 文件名；在旧客户端退场前，stable
-  Latest 可暂时保留 beta ZIP 与 `.sha256` 的兼容副本，但必须核对其 SHA256 与 beta
-  Release 完全一致。新更新器不得依赖这条兼容路径。
+- 更新器先查询 GitCode。API、附件或校验失败时回退到 GitHub，重新选择同一频道并完整校验。仅下载包通过验证后才原子替换本地 ZIP，后续展开仍是逐文件写入。
+- 旧更新器的兼容附件仅供过渡。新版本的判断依据是同频道发布列表和对应的资产，详见[发布与更新](README.md#releases)。
 - ZIP 解压要先验证全部成员，拒绝 zip-slip、绝对路径、符号链接和越界目标；实时配置不能被更新包直接覆盖，示例配置应单独输出。
 - 配置比较按 `ConfigParser` 的 section/key/value 语义进行，忽略注释、空行、键顺序和选项键大小写；section 名称仍按 `ConfigParser` 的匹配语义处理。如果要比较当前配置，应先选定可信的示例或上游基线，不能把“两个文件相同”误判为没有本地改动。
 - beta/stable 更新包采用同一份最小运行清单：根目录只保留入口、配置、许可证、
@@ -93,7 +80,7 @@ HTTP handler 必须先把 Emby/Plex 请求解析成完整播放数据，再把�
 
 静态检查和单元测试只能证明对应代码路径；实际 beta/stable 成品还要检查 staging、ZIP
 布局、sidecar 和干净环境启动。涉及播放、字幕、CloudDrive2、Emby 控制台或
-mpv/IINA 外观/行为时，真实客户端验收仍是独立层级，不能用“测试通过”替代。
+mpv 系列播放器行为时，真实客户端验收仍是独立层级，不能用“测试通过”替代。
 
 ## 3. 只保留为参考、暂不并入 ETLP 的内容
 

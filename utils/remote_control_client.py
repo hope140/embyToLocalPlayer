@@ -22,6 +22,10 @@ from utils.emby_session_api import (
     EmbySessionApi,
     remote_control_enabled as is_remote_control_enabled,
 )
+from utils.ewt_realtime_sync import (
+    EwtRealtimeSyncClient,
+    is_ewt_realtime_message_type,
+)
 from utils.players import get_mpv_snapshot, mpv_display_message, mpv_seek, mpv_set_pause
 
 
@@ -83,7 +87,7 @@ def _message_type_label(value):
     """Return a known message type or a hash-only label for diagnostics."""
 
     normalized = str(value or "").strip().lower()
-    if normalized in ("playstate", "generalcommand", "forcekeepalive"):
+    if normalized in ("playstate", "generalcommand", "forcekeepalive") or is_ewt_realtime_message_type(normalized):
         return normalized
     return f"unknown_{_short_hash(normalized)}"
 
@@ -196,12 +200,16 @@ class RemoteControlClient:
                  heartbeat_timeout=_HEARTBEAT_DEFAULT_TIMEOUT,
                  ws_timeout=0.5, reconnect_min=1.0,
                  reconnect_max=30.0, seek_threshold=3.0, snapshot_interval=0.2,
-                 clock=None, episodes_by_title=None):
+                 clock=None, episodes_by_title=None,
+                 realtime_sync_enabled=None):
         self.data = data or {}
         self.player = player or mpv
         # media-title -> episode data mapping for the current playlist.  Used
         # to follow mpv into the next episode without losing the Emby session.
         self.episodes_by_title = episodes_by_title or {}
+        self._single_playback = not self.episodes_by_title
+        if self._single_playback and self.data.get('media_title'):
+            self.episodes_by_title[self.data['media_title']] = dict(self.data, is_start_file=True)
         # ``enabled`` is the historical constructor override.  Keep it for
         # callers/tests while offering descriptive remote-control spellings for
         # new integrations.  The most explicit value wins.
@@ -274,6 +282,25 @@ class RemoteControlClient:
         # without starting the worker.  Once start() is called, messages are
         # accepted only from the active socket generation.
         self._transport_state_required = False
+        rt_enabled = (
+            bool(realtime_sync_enabled)
+            if realtime_sync_enabled is not None
+            else bool(self.data.get('ewt_realtime_sync', True))
+        )
+        self.realtime_sync = EwtRealtimeSyncClient(
+            device_id=getattr(self.session_api, 'control_device_id', '') or '',
+            item_id=getattr(self.session_api, 'item_id', '') or '',
+            media_source_id=getattr(self.session_api, 'media_source_id', '') or '',
+            play_session_id=getattr(self.session_api, 'play_session_id', '') or '',
+            session_id=getattr(self.session_api, 'session_id', '') or '',
+            client_tag='etlp-mpv',
+            send_ws_message=self._send_realtime_ws,
+            get_snapshot=self._snapshot,
+            player=self.player,
+            switch_item_handler=self._handle_remote_switch_item,
+            clock=self._clock,
+            enabled=rt_enabled,
+        )
 
     @property
     def thread(self):
@@ -456,6 +483,10 @@ class RemoteControlClient:
                 self._report_stopped()
             return
         self._stop_event.set()
+        try:
+            self.realtime_sync.on_stop(reason='playback_stopped')
+        except Exception:
+            pass
         # Capture/send the final state before closing the socket.  The HTTP
         # call is independent of WebSocket state and is retried by the helper.
         # Setting the event first prevents a fresh progress poll from starting
@@ -516,6 +547,10 @@ class RemoteControlClient:
                 self._last_close_reason_hash = None
         if ws is None or not close_target:
             return False
+        try:
+            self.realtime_sync.on_ws_disconnected(generation=generation)
+        except Exception:
+            pass
         try:
             ws.close()
         except Exception:
@@ -615,6 +650,12 @@ class RemoteControlClient:
             self._backoff = self.reconnect_min
             self._next_connect_at = 0.0
             self._last_heartbeat_at = self._clock()
+        try:
+            if self.session_api.session_id:
+                self.realtime_sync.session_id = str(self.session_api.session_id)
+            self.realtime_sync.on_ws_connected(ws=ws, generation=generation)
+        except Exception:
+            pass
         return ws
 
     def _send_identity(self, ws, generation=None):
@@ -644,6 +685,186 @@ class RemoteControlClient:
             return True
         except Exception:
             return False
+
+    def _send_realtime_ws(self, payload, *, ws=None, generation=None):
+        with self._ws_lock:
+            target_ws = ws if ws is not None else self._ws
+            target_gen = generation if generation is not None else self._ws_generation
+            if target_ws is None:
+                return False
+            if self._ws is not None and (
+                target_ws is not self._ws or target_gen != self._ws_generation
+            ):
+                return False
+        return self._send_ws(target_ws, payload)
+
+    def _resolve_switch_episode(self, item_id, media_source_id):
+        """Resolve the exact source, preferring the local playlist and mapped media."""
+        from urllib.parse import quote, urlencode
+
+        target = str(item_id or '').strip()
+        source = str(media_source_id or '').strip()
+        if not target or target in ('.', '..'):
+            return None
+
+        def matches(value, expected):
+            return str(value or '').casefold() == expected.casefold()
+
+        rows = [dict(ep, media_title=title) for title, ep in list(self.episodes_by_title.items())
+                if isinstance(ep, dict) and matches(ep.get('item_id'), target)
+                and (not source or matches(ep.get('media_source_id'), source))
+                and (ep.get('media_path') or ep.get('stream_url'))]
+        if rows:
+            if not source and len({str(ep.get('media_source_id') or '').casefold() for ep in rows}) > 1:
+                return None
+            return rows[0]
+
+        api = self.session_api
+        if not getattr(api, 'http_base_url', None) or not getattr(api, 'api_key', None):
+            return None
+        params = {'IsPlayback': 'false'}
+        if api.user_id:
+            params['UserId'] = api.user_id
+        key = quote(target, safe='')
+        info = api._request(f'Items/{key}/PlaybackInfo', params=params, timeout=5)
+        sources = [s for s in (info or {}).get('MediaSources') or []
+                   if isinstance(s, dict) and s.get('Id') and (not source or matches(s['Id'], source))]
+        if len(sources) != 1:
+            return None
+        src = sources[0]
+        source = str(src['Id'])
+        ext = str(src.get('Container') or '').split(',')[0].strip().lower()
+        suffix = '.' + ext if ext.isalnum() and ext != 'strm' else ''
+        query = urlencode({'MediaSourceId': source, 'Static': 'true', 'api_key': api.api_key,
+                           'DeviceId': api.control_device_id, 'PlaySessionId': api.play_session_id})
+        url = f'{api.http_base_url}/videos/{key}/stream{suffix}?{query}'
+        title = 'Emby-' + _short_hash((target, source))
+        while title in self.episodes_by_title:
+            title += '-2'
+        ep = {k: self.data[k] for k in ('server', 'scheme', 'netloc', 'api_key', 'user_id',
+              'device_id', 'headers', 'play_session_id', 'server_version') if k in self.data}
+        return dict(ep, item_id=target, media_source_id=source, media_path=url, stream_url=url,
+                    media_title=title, file_path=title + suffix, basename=title + suffix,
+                    total_sec=int(src.get('RunTimeTicks') or 0) // 10**7 or 86400,
+                    start_sec=0, order=len(self.episodes_by_title), chapters=[], sub_file=None)
+
+    def _queue_switch_episode(self, ep):
+        """Map the actual mpv window, which may cover only part of the season."""
+        from utils.players import _mpv_path_key, _register_mpv_chapter_data, prepare_subtitle
+
+        mpv = self.player
+        title = ep['media_title']
+        path = ep.get('media_path') or ep.get('stream_url')
+        paths = [path, ep.get('redirect_url')]
+        if ep.get('is_start_file'):
+            paths.append(getattr(mpv, '_etlp_startup_media_path', None))
+        keys = {_mpv_path_key(p) for p in paths if p}
+        keys.discard(None)
+        playlist = mpv.command('get_property', 'playlist')
+        if not keys or not isinstance(playlist, list) or not playlist:
+            return None
+        titles = list(getattr(mpv, 'mpv_playlist_titles', []) or [])
+        hits = [i for i, row in enumerate(playlist) if _mpv_path_key(row.get('filename')) in keys]
+        if hits:
+            tagged = [i for i in hits if i < len(titles) and titles[i] == title]
+            if len(tagged) == 1:
+                index = tagged[0]
+            elif len(hits) == 1 and hits[0] >= len(titles):
+                index = hits[0]
+            else:
+                return None
+            return index, _mpv_path_key(playlist[index]['filename'])
+
+        options = [f'force-media-title="{title}"', 'start=0']
+        if ep.get('sub_file'):
+            options.append('sub-file=' + prepare_subtitle(ep['sub_file'], ep))
+        if ep.get('sub_inner_idx'):
+            options.append('sid=' + str(ep['sub_inner_idx']))
+        cmd = ['loadfile', path, 'append']
+        commands = mpv.command('get_property', 'command-list') or []
+        if any(a.get('name') == 'index' for c in commands if c.get('name') == 'loadfile'
+               for a in c.get('args', [])):
+            cmd.append('-1')
+        cmd.append(','.join(options))
+        _register_mpv_chapter_data(mpv, ep, path)
+        mpv.command(*cmd)
+        rows = mpv.command('get_property', 'playlist')
+        index = len(playlist)
+        if len(rows) != index + 1 or _mpv_path_key(rows[index].get('filename')) != _mpv_path_key(path):
+            return None
+        self.episodes_by_title.setdefault(title, ep)
+        if len(titles) == index:
+            mpv.mpv_playlist_titles = titles + [title]
+        return index, _mpv_path_key(path)
+
+    def _handle_remote_switch_item(self, *, item_id, media_source_id='', start_position_ms=0, is_paused=False):
+        """Do not move the HTTP/WS identity until mpv confirms the selected file."""
+        from utils.players import _mpv_path_key
+
+        ws, generation = self._current_connection()
+
+        def current():
+            return not self._stop_event.is_set() and (
+                not self._transport_state_required or self._connection_is_current(ws, generation))
+
+        if not self.player or not current():
+            return False
+        try:
+            ep = self._resolve_switch_episode(item_id, media_source_id)
+            if not ep or not current():
+                return False
+            deadline = time.monotonic() + 10
+            while getattr(self.player, '_etlp_positions_ready', True) is False:
+                if not current() or time.monotonic() >= deadline:
+                    return False
+                self._stop_event.wait(0.05)
+            with self._report_lock:
+                if not current():
+                    return False
+                match = self._queue_switch_episode(ep)
+                if match is None or not current():
+                    return False
+                index, path = match
+                self.player.command('set_property', 'playlist-pos', index)
+                target = max(0, start_position_ms) / 1000.0
+                applied = False
+                while current() and time.monotonic() < deadline:
+                    self._stop_event.wait(0.05)
+                    try:
+                        if self.player.command('get_property', 'playlist-current-pos') != index:
+                            continue
+                        snap = self._snapshot()
+                        if (not snap or snap.get('media_title') != ep['media_title']
+                                or _mpv_path_key(self.player.command('get_property', 'path')) != path):
+                            continue
+                    except Exception:
+                        continue  # mpv properties can be unavailable while switching.
+                    if not current():
+                        return False
+                    delta = abs(snap['position_sec'] - target)
+                    if not applied:
+                        if delta > 0.35:
+                            self.player.command('seek', target, 'absolute+exact')
+                        if snap['is_paused'] != is_paused and not mpv_set_pause(self.player, is_paused):
+                            return False
+                        applied = True
+                    elif delta <= 1.0 and snap['is_paused'] == is_paused:
+                        source = str(ep.get('media_source_id') or '')
+                        if self.session_api.switch_playback_item(item_id=ep['item_id'], media_source_id=source) is False:
+                            return False
+                        if self._single_playback:
+                            self.data.update({k: ep[k] for k in ('item_id', 'media_source_id', 'media_title',
+                                              'file_path', 'basename', 'total_sec', 'media_path', 'stream_url') if k in ep})
+                        self._last_snapshot = None
+                        self._last_position = snap['position_sec']
+                        self._last_pause = snap['is_paused']
+                        self._last_playback_rate = snap.get('playback_rate', 1.0)
+                        self.realtime_sync.media_source_id = source
+                        self._report_wakeup.set()
+                        return True
+        except Exception as exc:
+            logger.info(f'remote-control switch failed error_type={type(exc).__name__}')
+        return False
 
     def _declare_capabilities(self, generation=None):
         now = self._clock()
@@ -1239,6 +1460,7 @@ class RemoteControlClient:
                         ):
                             self._enqueue_ws_message(message, ws, generation)
                         self._heartbeat(ws, self._clock(), generation)
+                        self.realtime_sync.on_ws_tick(ws=ws, generation=generation)
                     except Exception as exc:
                         self._log_disconnect(exc, ws, generation)
                         self._schedule_reconnect(ws, generation)
@@ -1309,9 +1531,11 @@ class RemoteControlClient:
             return result
 
         media_title = snapshot.get('media_title')
-        if media_title and media_title != self._last_snapshot.get('media_title'):
-            if self._switch_playback_item(media_title, position, paused, playback_rate):
-                self._last_report_at = now
+        if (media_title and media_title != self._last_snapshot.get('media_title')
+                and media_title in self.episodes_by_title):
+            if not self._switch_playback_item(media_title, position, paused, playback_rate):
+                return False
+            self._last_report_at = now
 
         previous_position = self._last_position
         previous_pause = self._last_pause
@@ -1348,12 +1572,17 @@ class RemoteControlClient:
         self._last_pause = paused
         self._last_playback_rate = playback_rate
         self._last_snapshot_at = now
+        try:
+            self.realtime_sync.on_local_snapshot(snapshot, now=now)
+        except Exception:
+            pass
         return result
 
     def _report_snapshot(self, force=False, snapshot=None):
-        if snapshot is None:
-            snapshot = self._snapshot()
-        return self.publish_snapshot(snapshot, force=force)
+        with self._report_lock:
+            if snapshot is None:
+                snapshot = self._snapshot()
+            return self.publish_snapshot(snapshot, force=force)
 
     def _report(self, method_name, position, paused, event_name, playback_rate=1.0):
         with self._report_lock:
@@ -1412,19 +1641,24 @@ class RemoteControlClient:
         if switch is None:
             return False
         try:
-            switch(item_id=ep.get('item_id'), media_source_id=ep.get('media_source_id'))
+            if switch(item_id=ep.get('item_id'), media_source_id=ep.get('media_source_id')) is False:
+                return False
         except Exception as exc:
             logger.info(f'remote-control item switch failed: {str(exc)[:120]}')
             return False
-        result = self._report(
-            'report_playing', position, paused, 'TimeUpdate', playback_rate,
-        )
-        if result:
-            logger.info(
-                'remote-control switched item '
-                f'title_hash={_short_hash(media_title)}'
-            )
-        return result
+        ws, generation = self._current_connection()
+        snapshot = {'position_sec': position, 'is_paused': paused, 'playback_rate': playback_rate,
+                    'media_title': media_title}
+        try:
+            self.realtime_sync.on_item_changed(ep.get('item_id'), ep.get('media_source_id'),
+                                               snapshot=snapshot, ws=ws, generation=generation)
+        except Exception as exc:
+            logger.info(f'remote-control item announcement failed error_type={type(exc).__name__}')
+        if not self._report('report_playing', position, paused, 'TimeUpdate', playback_rate):
+            self._last_snapshot = None  # retry Playing, without repeating the switch
+            return False
+        logger.info(f'remote-control switched item title_hash={_short_hash(media_title)}')
+        return True
 
     def _report_stopped(self):
         with self._report_lock:
@@ -1739,6 +1973,10 @@ class RemoteControlClient:
             return self._handle_playstate(payload)
         if message_type_label == 'generalcommand':
             return self._handle_general_command(payload)
+        if is_ewt_realtime_message_type(message_type):
+            return self.realtime_sync.handle_message(
+                message_type, payload, ws=_ws, generation=_generation,
+            )
         if message_type_label == 'forcekeepalive':
             # The next loop iteration sends a ping/KeepAlive promptly.
             if _ws is None:

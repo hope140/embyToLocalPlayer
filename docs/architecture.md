@@ -1,16 +1,10 @@
 # 当前架构
 
-本文只描述当前 ETLP checkout 分支代码已实现的结构和边界。功能细节、支持矩阵和
-配置说明见 [`FUNCTIONS.md`](../FUNCTIONS.md) 与 [`README.md`](../README.md)；稳定的
-跨模块取舍见 [`adr/README.md`](adr/README.md)。架构变化完成验证后，应先更新本文，
-再判断是否需要新增或更新 ADR。
+使用说明见[项目首页](../README.md)，参数与示例见[配置手册](../FUNCTIONS.md)，设计取舍见[架构决策](adr/README.md)。已发布版本的验收范围单列在[项目状态](项目当前状态与后续开发计划.md)。
 
 ## 运行时边界
 
-ETLP 是一个本地 Python 播放辅助服务：Emby 网页用户脚本向本机 HTTP 服务发送播放
-请求，服务解析媒体和播放列表数据，通过 mpv IPC 管理本地播放；可选能力通过独立
-的 CloudDrive2 gateway、Emby 会话回传和远程控制通道扩展。它不是公网媒体服务，
-也不包含同步观看房间。
+ETLP 接收本机 Emby 网页的播放请求，通过 mpv IPC 管理当前播放器。媒体可走 Emby 网络流、挂载路径或 CloudDrive2 网关。进度上报与独立控制会话分别处理。
 
 ```mermaid
 flowchart LR
@@ -20,8 +14,8 @@ flowchart LR
     D --> E["PlayerManager"]
     E --> F["mpv / mpv.net / mpv_embed"]
     F --> G["CloudDrive2 gateway（可选）"]
-    F --> H["最终进度回传"]
-    F -.-> I["Emby 远程控制 WebSocket（可选）"]
+    E --> H["Emby 进度回传"]
+    E -.-> I["Emby 远程控制 WebSocket（可选）"]
 ```
 
 ## 组件与职责
@@ -32,37 +26,42 @@ flowchart LR
 | 本地 HTTP 服务 | 精确路由、协议头/令牌校验、请求体解析、单播放占用、播放和打开文件夹、CD2 短期媒体 URL 和回环优雅关闭 | `utils/http_server.py`、`utils/http_security.py`、`utils/stop_instance.py` |
 | 数据解析 | 处理 Emby 响应、路径、STRM、版本、字幕和播放列表数据 | `utils/data_parser.py` |
 | 播放管理 | 启动播放器、连续播放、预热、播放状态读取和最终进度更新 | `utils/player_manager.py`、`utils/players.py`、`utils/prefetch.py` |
-| Emby 会话与远程控制 | 为当前播放建立独立控制身份，进行 HTTP/WebSocket 回传和控制命令处理 | `utils/emby_session_api.py`、`utils/remote_control_client.py` |
-| CloudDrive2 | 将明确映射的本地 STRM 路径短期登记为 opaque gateway URL，失败时回退本地路径 | `utils/clouddrive2_client.py`、`utils/clouddrive2_gateway.py` |
-| 更新与配置比较 | 按当前频道选择对应 ZIP 与 sidecar，保护本地配置、安全解压示例配置并输出语义差异 | `utils/update.py`、`utils/config_diff.py` |
+| Emby 会话与远程控制 | 为当前播放建立独立控制身份，进行 HTTP/WebSocket 回传和控制命令处理 | `utils/emby_session_api.py`、`utils/remote_control_client.py`、`utils/ewt_realtime_sync.py` |
+| CloudDrive2 | 为可映射的 STRM 本地媒体生成临时地址，播放器访问时才请求云端解析 | `utils/clouddrive2_client.py`、`utils/clouddrive2_gateway.py` |
+| 更新与配置比较 | 按频道选取 ZIP 与校验文件，保留用户 INI，单独输出示例和差异 | `utils/update.py`、`utils/config_diff.py` |
+
+<a id="local-http"></a>
+
+## 本地 HTTP 接口
+
+服务默认监听 `127.0.0.1:58000`。以下路径来自 `utils/http_server.py`。POST 允许结尾斜杠，要求回环来源、`X-ETLP-Protocol: 1`、JSON 对象与有效的 `Content-Length`。请求体上限为 1 MiB。
+
+| 方法与路径 | 作用和边界 |
+| --- | --- |
+| `GET /`、`GET /favicon.ico` | 返回 `Server is running`，只表明本地 HTTP 服务在响应。 |
+| `POST /embyToLocalPlayer` | 先解析播放数据并检查播放器，再创建后台播放线程。成功响应表示请求已接受。 |
+| `POST /openFolder` | 使用本机映射路径打开文件或所在目录。 |
+| `POST /shutdown` | 先响应再关闭监听，释放进程锁。 |
+| `GET /miss_runtime_start_sec` | 查询或记录时长未知的 STRM 续播位置。非回环请求校验 Bearer 令牌。 |
+| `GET /cd2/<nonce>`、`HEAD /cd2/<nonce>` | 按短期标识、客户端绑定与地址判定处理。外部客户端另验令牌。 |
+
+播放入口用 `409 playback_busy` 表示已有播放，`422 mpv_not_configured` 表示没有可用的播放器，超出请求体限制返回 `413`。对过大的显式队列，用户脚本会精简重复数据，保留有序条目 ID 和当前媒体源相关的分集信息。
 
 ## 当前跨组件约束
 
-1. 本地 HTTP 默认只监听回环地址；非回环绑定需要强 token，动作接口和媒体 URL
-   不能扩大为通用公网 API。
+1. 非回环绑定需要至少 32 个字符的随机令牌。操作接口和媒体 URL 仅供受控的播放流程使用。
 2. Emby 请求必须先解析为完整播放数据，再创建后台播放线程；解析失败不能
    伪装成已成功分派。
 3. 远程控制是当前播放器的可选能力。WebSocket 依赖、网络、会话和命令失败时，
    应降级为无远程控制，不破坏普通播放和退出时的最终进度回传。
 4. 控制命令必须绑定当前播放 session、控制设备和用户上下文；状态回传中的 Item/
    MediaSource 要跟随当前播放项目，旧 session 的命令不能被新播放确认。
-5. STRM 本地预热和 CloudDrive2 解析均是 best-effort：超时或不可用时保留原有
-   路径判断和回退路径，不能阻塞播放启动。
+5. 本地路径等待与预热读取分别受重试时间和预热超时约束。CD2 在网关实际收到请求时才解析，登记成功不能证明已取得直链。
 6. ETLP 在导入配置、HTTP 和 bundled dependency bootstrap 之前取得基于操作系统的跨进程实例锁；第二个 ETLP 进程直接退出，残留锁文件
    本身不代表活动实例。启动阶段不按进程名清理外部播放器，未知端口占用者不得被终止。
    播放路由使用进程内 playback lease 同时只接纳一个活动播放器；第二个播放请求返回
    `409 playback_busy`，mpv IPC 未连接时仍等待已启动的进程退出，再释放占用。
-7. `stable` 是默认分支，`beta` 是测试分支，`main` 只同步上游。打包脚本要求当前
-   分支与频道一致；更新器按安装包内的频道先从 GitCode Releases API 选择同时包含对应
-   ZIP 与 SHA-256 sidecar 的已发布 tag，GitCode API、附件下载或校验失败时才回退 GitHub
-   Releases API，并对 GitHub 结果完整重复校验，不使用跨频道的 `Latest` 资产。GitCode
-   Release 附件优先使用 API 返回的 `browser_download_url`，缺失时使用官方 attachment
-   download endpoint。新 Release 若额外提供 `release-plan.json`，更新器在下载并替换前
-   校验其 schema、频道、tag、分支、资产名、SHA-256 和包大小；没有该清单的历史 Release
-   继续使用 sidecar-only 兼容路径。
-   配置文件不由更新包直接覆盖，ZIP 成员必须先经过安全校验。用户脚本仍使用经过验证的
-   GitHub branch raw 地址，因为 GitCode 内容 API 的下载链接带 blob SHA，不能作为稳定的
-   Tampermonkey 更新入口。
+7. `stable` 和 `beta` 使用各自的安装包元数据。更新器先查 GitCode，再回退到 GitHub，每次都独立校验同频道的 ZIP、校验文件和可选发布清单。更新器替换本地 ZIP 前校验归档，用户 INI 单独保留。详见[更新器选包规则](README.md#updater)。
 8. ETLP 的关闭入口是回环 `POST /shutdown` 或 `POST /shutdown/`，并要求
    `X-ETLP-Protocol: 1`。处理器先返回 `{"shutdown": true}`，再由独立 daemon 线程调用
    `HTTPServer.shutdown()`；`run_server()` 在服务循环退出后调用 `server_close()`，主进程
@@ -77,22 +76,28 @@ flowchart LR
 11. 仅在启用连续播放时获取列表。显式列表请求围绕当前条目选取最多 200 项。按媒体源识别起播项，以唯一标题映射进度。执行完前插和追加后才能使用最终列表位置补报。
 12. 每次播放独立维护预取进度。下一集 HTTP 首尾预取只读，挂载路径预热和外部字幕缓存独立。支持范围的取舍见 [ADR-003](adr/003-emby-mpv-playback.md)。
 
+### 一起观看实时同步
+
+远控连接复用 Emby WebSocket。两端同片且服务端激活后，客户端根据房间时钟校准进度，执行控制后读取 mpv 实际状态再回复。实际发出 Seek 后最多等待 1.8 秒，其他操作最多等待 0.75 秒。确认时核对暂停状态和位置，允许 1.25 秒误差，并考虑等待期间的正常播放进度。临时断线后保留存活端心跳，服务端要求重新握手时再发送 Hello。被替换的设备停止续租。单人观看时断线不会改变用户倍速。
+
+主控切集时上报新片的实际位置和暂停状态。接收端核对 ItemId 与指定的 MediaSourceId，优先在 mpv 实际队列定位，必要时追加条目。确认队列位置、路径、标题、时间和暂停状态后才更新播放身份和重新握手。对应测试见 `test_ewt_realtime_sync.py` 和 `test_remote_control_client.py`。
+
 ## 生命周期与数据存放
 
 - 进程在取得实例锁后准备随包依赖、配置和 HTTP 模块。启动重定向缓存清理后，进入 `run_server()`。收到回环关闭请求后，
   服务循环退出并关闭监听 socket，实例锁释放覆盖正常退出和启动异常路径。
 - 播放器、远程控制和播放列表状态主要保存在进程对象中；配置、STRM 字幕缓存、
   更新 archive 和示例配置使用现有配置路径及临时目录，不引入房间或服务端状态库。
-- CloudDrive2 gateway 只保留短期 nonce 到本地路径的进程内映射；解析失败继续尝试
-  原挂载路径（媒体文件直发，或 `.strm` 指针读取其内容 URL 后 307 重定向），不能把
-  gateway 当成公网永久 URL。
+- CD2 映射和短期路由决策留在进程内。媒体路径优先使用云端解析结果，失败时依次尝试符合要求的本地媒体、登记的网络回退地址和同名 STRM 指针。若入口本身为 STRM 指针，优先使用登记的网络地址，然后尝试指针中的有效地址。网关不把指针文本当作视频返回。
+- 远控客户端成功启动后负责独立会话的实时上报。未启动时，播放管理器按 `playing_feedback_*` 检查普通实时反馈。单集和连播各自负责收尾，已经成功关闭的普通会话不再重复补报。
+- [默认模板](../embyToLocalPlayer_config.ini)与运行时缺省值是两套信息。启动时按平台文件、个人文件、随包模板的顺序选第一份。读取配置时不会把后一份的值合并进前一份。
 
 ## 证据与维护
 
 上述结论来自当前入口、HTTP、解析、播放器、远程控制、CloudDrive2、更新器实现和
 对应测试：
 
-- `tests/test_http_server_security.py`
+- `tests/test_default_config.py`、`tests/test_http_server_security.py`
 - `tests/test_remote_control_client.py`
 - `tests/test_local_path_preheat.py`
 - `tests/test_discard_prefetch.py`

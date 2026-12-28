@@ -1,156 +1,169 @@
-# embyToLocalPlayer 功能与维护参考
+# ETLP 功能与配置手册
 
-本文以当前 checkout 分支的代码、`embyToLocalPlayer_config.ini` 和
-`user_script/embyToLocalPlayer.user.js` 为准，服务维护、排错和小范围改动。安装步骤看
-[README.md](README.md)；不要把上游 README 或其他分支的历史功能当作当前频道承诺。
+[安装与升级](README.md) · [默认 INI](embyToLocalPlayer_config.ini) · [常见问题](README.md#faq) · [维护与测试](docs/README.md)
 
-## 开源许可与致谢
+本文按仓库的通用模板说明。正在使用 `2026.12.28-beta` 的用户请先看实际 INI。该版本的 ZIP 早于这次模板整理，保留了当时的示例路径、主机关键词和版本偏好。
 
-本项目遵循根目录 [Apache License, Version 2.0](LICENSE)。本仓库基于并跟踪上游 [kjtsune/embyToLocalPlayer](https://github.com/kjtsune/embyToLocalPlayer)，感谢上游作者 **kjtsune** 及所有贡献者；再分发修改版本时，应保留许可证、版权和归属声明，并标注修改内容。
+## 找到生效的配置
 
-## 1. 分支边界
+ETLP 每次只选一个 INI。按下表从上到下找，遇到第一个存在的文件就停止。各文件之间不会合并。
 
-| 项目 | 当前频道的结论 |
-| --- | --- |
-| 上游关系 | `main` 只同步 [kjtsune/embyToLocalPlayer](https://github.com/kjtsune/embyToLocalPlayer)；`beta` 和 `stable` 在本仓库独立维护。 |
-| CloudDrive2 | `[clouddrive2]` 启用后，使用本地 CloudDrive2 gRPC API、`path_map` 和 ETLP 短期本地 gateway 解析 STRM；失败回退原挂载文件。 |
-| mpv 连播章节 | Emby 条目请求同时获取 `Chapters`，每集独立传递完整章节；mpv/mpv.net 加载后按实际媒体路径补齐空章节列表，保留已有内嵌章节。Emby 与媒体均无章节时保持为空。 |
-| 独立远程控制 | `[remote_control]` 为当前 mpv 系列 建立独立 Emby 会话控制通道，支持暂停/继续、seek、停止和消息显示；只作用于当前机器。 |
-| 实时反馈 | `[dev] playing_feedback_*` 面向 mpv 系列 回传播放位置和暂停状态；普通最终回传由 `[emby] update_progress` 控制。 |
-| 明确排除 | 本项目不实现同步观看房间；该能力请使用独立项目 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether)。同时不对豆瓣/Bangumi、Simkl/Trakt、聚合搜索等旁线能力提供支持承诺。 |
+| 顺序 | 程序目录下的文件 | 用途 |
+| --- | --- | --- |
+| 1 | `embyToLocalPlayer-Windows.ini`、`embyToLocalPlayer-Darwin.ini` 或 `embyToLocalPlayer-Linux.ini` | 当前平台专用配置 |
+| 2 | `embyToLocalPlayer.ini` | 自己维护的通用配置 |
+| 3 | `embyToLocalPlayer_config.ini` | 随包模板，也是首次解压后的默认配置 |
 
-### 1.1 频道规则
+要单独维护个人配置，可复制完整模板为 `embyToLocalPlayer.ini` 后修改。先检查有没有优先级更高的平台文件。用 UTF-8 保存，修改后重启服务，在启动日志中核对 `ini path`。
 
-- `stable` 是默认分支和稳定发布频道。只能从 `stable` 运行
-  `scripts/package_stable.ps1`，包名为 `etlp-remote-control-stable.zip`。
-- `beta` 是测试频道。只能从 `beta` 运行 `scripts/package_beta.ps1`，版本 tag 以
-  `-beta` 结尾，包名为 `etlp-remote-control-beta.zip`。
-- Windows 频道包必须包含 `python_embed/python.exe`、`python_embed/python39.dll`、
-  `python_embed/python39._pth` 和 `third_party/*.whl`。发布包自带 Python 3.9 x86
-  embedded runtime 与依赖，运行时只从包内本地准备依赖，不联网下载；维护者可通过
-  `-PythonEmbedDirectory <目录>` 指定未提交到仓库的本机运行时目录。
-- `main` 只同步上游，不打包、不创建频道 Release，也不作为用户安装入口。
-- GitHub 展示规则固定为：stable Release 是 `Latest`，beta Release 是 `Prerelease`；
-  更新器仍通过 Releases API 按频道选择资产，不依赖单一 `Latest` 下载入口。
-- 发布入口使用 `scripts/release_prepare.ps1` 生成的 `release-plan.json`；
-  `scripts/release_publish.ps1` 默认只做本地校验和 dry-run，只有显式 `-Execute` 才会调用
-  `gh` 创建新 Release，并拒绝覆盖已有 Release。
-- 更新器读取 `utils/release_info.py` 中的频道值，通过 GitHub Releases API 选择同频道且
-  同时包含 ZIP 与 `.sha256` 的已发布 tag；旧版或源码安装没有合法频道值时兼容为 beta。
-- `[dev] update_cdn_url` 可选，留空时直连 GitHub；填写时必须是包含且仅包含一个 `{url}`
-  的 HTTPS URL 模板，例如 `https://your-cdn.example/{url}`。启用后 Releases API、checksum
-  sidecar 和 ZIP 请求都套用该模板，非法模板会明确失败。这是用户自选代理，默认不内置
-  `ghproxy`、`ghfast` 等不稳定第三方域名，日志只记录 CDN 是否启用，不打印完整配置值。
-  jsDelivr 适合仓库文件或油猴脚本分发，不能直接承载本项目生成的 Release ZIP；不要将其
-  假设为 Release 资产的默认代理。
-- 新 Release 若包含 `release-plan.json`，更新器会在下载 ZIP 前校验清单的频道、tag、分支、
-  资产名、SHA-256 和 schema；下载后还会校验 ZIP 大小。历史 Release 没有该清单时，继续
-  使用原有的 Releases API、checksum sidecar、ZIP 三次请求和 SHA-256 兼容路径。
-- 旧版 beta 更新器仍请求 `releases/latest/download/etlp-remote-control-beta.zip`；为完成一次性
-  自举升级，stable Latest Release 暂时保留同名 beta ZIP 与 `.sha256` 兼容资产。新更新器
-  不使用这两个跨 Release 兼容资产。
-- 油猴脚本保留同一脚本身份，但 update/download/homepage/support URL 随频道指向对应
-  分支。安装时只保留一个频道，切换频道前先卸载或覆盖旧脚本。
+更新器会另外写出 `embyToLocalPlayer_example.ini`。新模板增加了配置项，或某个值与本地不同，更新器会把对应的示例值写进 `embyToLocalPlayer_diff.ini`。差异文件可能来自上一次更新，请看修改时间。这里的值不会自动套用。仅本地存在的键不会列出。极老版本的字幕和 STRM 字段会在启动时触发独立的备份与迁移。
 
-## 2. 运行链路
+如需双向比较，在程序目录运行下列命令，将第一个文件名换成实际生效的文件。**输出含原始配置值**，仅供本机查看。
 
-```mermaid
-flowchart LR
-    A["Emby 网页"] --> B["油猴脚本"]
-    B --> C["本地 HTTP 服务 :58000"]
-    C --> D["解析媒体、字幕、版本和播放列表"]
-    D --> E{"播放模式"}
-    E -->|网络| F["服务器流或 STRM 直连"]
-    E -->|读盘| G["[src]/[dst] 后的本地路径"]
-    G --> H["CloudDrive2 gateway（可选）"]
-    F --> I["mpv 系列"]
-    G --> I
-    H --> I
-    I --> J["最终进度；mpv 系列 可实时反馈"]
-    J --> K["Emby 会话"]
-    I -.-> L["remote_control WebSocket（可选）"]
-    L -.-> I
+```powershell
+.\python_embed\python.exe .\utils\config_diff.py .\embyToLocalPlayer_config.ini .\embyToLocalPlayer_example.ini
 ```
 
-| 组件 | 主要职责 | 代码入口 |
+## 播放器
+
+`[exe]` 左边是别名，右边是可执行文件的路径或系统能找到的命令。`[emby] player` 填别名。选用下表示例时修改对应行，避免在同一分区重复写键。
+
+| 使用方式 | `[exe]` 示例 | `[emby] player` |
 | --- | --- | --- |
-| 浏览器脚本 | 拦截播放请求、切换网页/本地模式、读取媒体信息、增强页面 | `user_script/embyToLocalPlayer.user.js` |
-| Python 入口 | 取得实例锁、读取配置、启动重定向缓存清理和本地服务 | `embyToLocalPlayer.py` |
-| HTTP 服务 | 接收脚本请求，分派播放、文件夹和 STRM gateway 请求，并提供回环优雅关闭入口 | `utils/http_server.py`、`utils/stop_instance.py` |
-| 数据解析 | 处理 Emby 响应、版本、字幕、STRM 和播放列表 | `utils/data_parser.py` |
-| 播放器管理 | 启动播放器、维护连续播放、获取位置和暂停状态 | `utils/player_manager.py`、`utils/players.py`、`utils/prefetch.py` |
-| 服务端会话 | 最终/实时进度回传、Emby 会话和控制能力声明 | `utils/net_tools.py`、`utils/emby_session_api.py`、`utils/remote_control_client.py` |
-| CloudDrive2 | 路径映射、gRPC URL 解析、短期本地 gateway | `utils/clouddrive2_client.py`、`utils/clouddrive2_gateway.py` |
-| 配置与通用工具 | INI、播放器别名、日志、路径和进程处理 | `utils/configs.py`、`utils/tools.py` |
+| 已加入 PATH 的 mpv | `mpv = mpv` | `mpv` |
+| Windows mpv | `mpv = C:\Apps\mpv\mpv.exe` | `mpv` |
+| Windows mpv.net | `mpve = C:\Apps\mpv.net\mpvnet.exe` | `mpve` |
+| macOS mpv.app | `mpvm = /Applications/mpv.app/Contents/MacOS/mpv` | `mpvm` |
+| Linux Flatpak | `flat_mpv = /var/lib/flatpak/exports/bin/io.mpv.Mpv` | `flat_mpv` |
 
-## 3. 支持矩阵与实现边界
+- **便携目录**。把 mpv 及其运行文件放在程序目录下，入口为 `mpv_embed/mpv.exe`。新放入的便携版优先于常规默认项。这个选择只在运行时生效。
+- **按路径选择**。`[dev] player_by_path` 先于默认项。按分号划分规则，逗号划分同一规则中的匹配词，忽略大小写，先匹配的规则优先。示例值 `mpve: anime, concert ; mpv: \.iso$, __bdmv`。路径关键词支持正则表达式。填写时请留意 `.` 等特殊字符。
+- **找不到时**。ETLP 会在可识别的 mpv 别名中继续查找。若程序都不可用，网页会提示 `422 mpv_not_configured`。只把目录起名为 mpv 不能让其他播放器获得 IPC 支持。
+- **启动方式**。`[emby] fullscreen = yes` 请求全屏。mpv.net 通过 IPC 的 `sub-add` 加载外挂字幕，并用 `--auto-load-folder=no` 避免重复添加邻近文件。标准 mpv 使用 `--autocreate-playlist=no`。`[dev] mpv_input_ipc_server` 通常留空。
 
-### Emby 与 mpv
+<a id="paths"></a>
 
-| 入口 | 播放与连播 | 进度和字幕 |
+## 路径映射
+
+只有本机能直接打开媒体时，才需要在脚本菜单开启“读取硬盘模式”。如果服务端与本机看到的文件路径相同，`[src]` 和 `[dst]` 可以都留空。
+
+假设 Emby 显示 `/srv/media/shows/示例剧/S01E01.mkv`，本机可以打开 `M:\Shows\示例剧\S01E01.mkv`，就在已有分区中填入同名键。
+
+```ini
+[src]
+shows = /srv/media/shows/
+
+[dst]
+shows = M:\Shows\
+```
+
+`shows` 可以换成别的名字，两侧必须相同。ETLP 按配置顺序匹配路径开头，区分大小写。建议更具体的前缀写在前面，两侧的目录前缀都保留末尾分隔符，以免 `/shows` 也匹配 `/shows-old`。
+
+| `[dev]` 选项 | 模板值 | 使用说明 |
 | --- | --- | --- |
-| mpv | Windows、macOS 和 Linux 的 mpv 可执行文件 | 通过 IPC 控制和采集进度，启动参数传入外挂字幕 |
-| mpv.net | `mpvnet.exe` 等 mpv.net 入口 | 以 `--auto-load-folder=no` 关闭目录自动添加，外挂字幕通过 IPC 的 `sub-add` 加载 |
-| mpv_embed | 程序目录下的 `mpv_embed/mpv.exe` | 共用 mpv 的字幕、章节、预取及回传流程 |
+| `path_check` | `no` | 改为 `yes` 后检查转换目标是否存在，并尝试 Unicode NFC/NFD 文件名。慢挂载可能增加等待。 |
+| `force_disk_mode_path` | 空 | 对指定的服务端路径前缀强制读盘。通常保留空值，使用浏览器开关。 |
+| `strm_direct_host` | 空 | 指定可直连 STRM 内部地址的 Emby 主机关键词。播放器须能访问目标。 |
 
-- Emby 网页支持服务端流、挂载盘、STRM 和 CD2。播放时根据路径规则、默认别名与可用的 mpv 回退项选择程序。播放器配置不可用返回 `422 mpv_not_configured`，播放占用返回 `409 playback_busy`。
-- 单集模式直接采集进度。连播模式按 `MediaSourceId` 锁定起播项，为其他同名项生成唯一显示标题。显式队列每次查询最多 200 项，按原列表顺序映射。mpv 的追加条数另由 `item_limit` 控制。
-- 片头位置只接受 mpv 的 `intro-start-sec` 消息，单位为秒。使用当前服务进程的内存，按服务器、用户、剧集和季区分。正常续播、原生章节和 Emby 提供的章节优先。
-- 实时反馈能报告播放及暂停状态。普通反馈的每次成功停止只上报一次。控制通道保持独立身份及自己的生命周期。
+<a id="strm-and-cd2"></a>
 
-## 4. 配置速查
+## STRM 与 CloudDrive2
 
-| 区域 | 关键字段 | 用途 |
+**先确认两次转换。** 仍用上面的 `shows` 映射。Emby 条目为 `/srv/media/shows/示例剧/S01E01.strm`，媒体源能确定后缀为 `.mkv`，就会尝试本地 `M:\Shows\示例剧\S01E01.mkv`。如果 CD2 里对应文件为 `/Library/Shows/示例剧/S01E01.mkv`，再填写以下分区。
+
+```ini
+[clouddrive2]
+enable = yes
+origin = http://127.0.0.1:19798
+api_token =
+path_map = M:\Shows=>/Library/Shows
+request_timeout_seconds = 2
+refresh_parent_levels = 3
+```
+
+通用模板默认关闭 CD2。需要时设为 `yes`，并让启动 ETLP 的进程能读到 `ETLP_CLOUDDRIVE2_TOKEN`，或只在本机 INI 中填写 `api_token`。环境变量优先。`origin` 填 CD2 API 地址。`path_map` 填一对本地前缀与云端前缀，Windows 盘符和 UNC 路径均须明确映射。
+
+`request_timeout_seconds` 是单次请求的超时秒数。查找失败时可从直接父目录向上刷新。`refresh_parent_levels` 默认 3，非整数回到 3，整数限制在 1 到 8 之间。
+
+**如何确认走了 CD2。** 看到 `/cd2/` 说明播放器正在访问本地网关。日志中的 `cd2 gateway resolve kind=media status=success` 才表示媒体地址解析成功。若解析失败，网关会依次尝试可读的挂载媒体、已登记的网络地址、同名 STRM 指针里的有效 HTTP 地址。只看到成功起播，无法判断走的是哪条路径。
+
+### STRM 本地选项
+
+| `[dev]` 选项 | 模板值 | 作用 |
 | --- | --- | --- |
-| `[exe]` | `mpv`、`mpve`、`mpvm`、`linux_mpv`、`flat_mpv` | 播放器可执行文件路径和别名。 |
-| `[emby]` | `player`、`update_progress`、`fullscreen` | 默认播放器、最终进度回传、自动全屏。 |
-| `[src]` / `[dst]` | 同名前缀键 | 把服务端显示路径映射为本地或挂载路径；按配置顺序匹配。 |
-| `[clouddrive2]` | `enable`、`origin`、`api_token`、`path_map`、`request_timeout_seconds`、`refresh_parent_levels` | CloudDrive2 gRPC 和 STRM gateway。Windows/UNC 路径必须有明确 `path_map`；`refresh_parent_levels` 默认 `3`，控制缺失文件时向上探测的祖先目录层数（范围 `1`–`8`）。 |
-| `[playlist]` | `enable_host`、`version_filter`、`item_limit`、`prefetch_host`、`prefetch_path`、`prefetch_percent` | 连播范围、版本匹配、条数限制和下一集 HTTP 首尾预取。 |
-| `[dev]` | `listen_on_localhost`、`http_server_token`、`update_cdn_url`、`strm_*`、`playing_feedback_*`、`force_disk_mode_path` | 本地 HTTP 安全、更新器 CDN、STRM、本地预热、实时反馈、代理、日志和高级播放策略。 |
-| `[remote_control]` | `enable` | 当前 mpv 系列 的 Emby 控制 WebSocket；默认 `yes`。 |
+| `strm_local_by_file_path` | `yes` | 读盘时按选中版本的 STRM 路径找同名媒体。 |
+| `strm_local_fallback_ext` | 空 | 当原文件名、内部路径和受支持的查询参数都不能确定媒体后缀时使用。只有确定媒体类型时才填写，例如 `mkv`。无法推导时回退网络播放。 |
+| `strm_local_path_retry_seconds` | `8` | 等待本地媒体路径就绪的秒数。设为 0 不重试。 |
+| `strm_local_path_preheat` | `yes` | 打开已就绪的挂载文件，读取开头一小段。 |
+| `strm_local_path_preheat_bytes` | `65536` | 单文件预热读取上限，单位为字节。 |
+| `strm_local_path_preheat_timeout_seconds` | `3` | 预热最多等待的秒数。超时后继续原播放流程。 |
+| `strm_local_subtitle_cache` | `yes` | 缓存本地 STRM 使用的 Emby 外挂字幕，失败时沿用字幕 URL。 |
+| `strm_local_subtitle_cache_days` | `30` | 字幕缓存保留天数，0 关闭按时间清理。 |
+| `strm_local_subtitle_cache_max_mb` | `200` | 缓存总量上限，单位 MiB，0 关闭按大小清理。 |
 
-浏览器脚本的 `webPlayerEnable`、`mountDiskEnable`、继续观看排序/隐藏等状态保存在油猴本地存储，不属于 INI；修改网页端行为时要同时检查脚本和 Python 入口收到的字段。
+字幕放在 `.tmp/subtitles`，每次启动后首次使用该缓存时执行清理。字幕缓存、挂载文件预热和 HTTP 预取互相独立。
 
-### CloudDrive2 维护约束
+<a id="playlist"></a>
 
-- `origin` 默认是 `http://127.0.0.1:19798`，指向 CloudDrive2 本机 API，不是 Emby 登录地址。
-- token 优先从 `ETLP_CLOUDDRIVE2_TOKEN` 读取；配置文件中的 `api_token` 只能作为回退来源，禁止提交真实 token。
-- `path_map` 使用 `本地前缀=>云端前缀`，例如 `X:\115=>/115open/115`。没有 token、映射或可用 gRPC 时，gateway 不会登记路径。
-- `refresh_parent_levels` 默认 `3`，直接父目录算第 1 层，用于覆盖“分类→剧名→Season→文件”等目录；非法值回退为 `3`，范围为 `1`–`8`。层数越大，冷目录缺失时可能产生更多刷新请求。
-- gateway URL 只暴露随机 nonce；本地路径和 CloudDrive2 凭据留在进程内存。解析失败必须继续走原挂载文件回退路径；本地回退只接受两类目标：扩展名合法且存在的媒体文件，或 `.strm` 指针文件内容中的首个 http(s) URL（307 重定向）。
-- 不要把 gateway 或本地 HTTP 服务配置为公网媒体服务；其设计目标是本机播放和受控的局部接口。
+## 连播与预取
 
-## 5. 代码导航
+`[playlist] enable_host` 留空时所有服务器均可使用连播。若只想对部分服务器启用，可填 `media.example.org, 192.168.1.10:8096`。这里按文本片段匹配，单个点会匹配很多域名和 IP 地址。
 
-| 修改目标 | 先看配置/前端开关 | 主要模块 | 必测范围 |
-| --- | --- | --- | --- |
-| 播放器启动或参数 | `[exe]`、`[emby] player`、`player_by_path` | `utils/tools.py`、`utils/players.py` | 启动、开始时间、字幕、停止、连续播放。 |
-| 网页播放按钮/模式 | `webPlayerEnable`、`mountDiskEnable` | `user_script/embyToLocalPlayer.user.js` | 首页、详情页、列表和直播边界。 |
-| 路径转换/读盘 | `[src]`、`[dst]`、`force_disk_mode_path`、`path_check` | `utils/tools.py`、`utils/data_parser.py` | Windows、Linux/macOS、特殊字符、STRM。 |
-| STRM 本地定位/预热 | `strm_direct_host`、`strm_local_*` | `utils/data_parser.py`、`utils/net_tools.py`、`utils/clouddrive2_*` | URL path、后缀、冷挂载、字幕缓存、CloudDrive2 回退。 |
-| 版本/字幕策略 | `version_prefer`、`version_filter`、`subtitle_priority` | `utils/data_parser.py`、`utils/players.py` | 首页播放、手选版本、下一集、内封/外挂字幕。 |
-| 连续播放 | `[playlist]` | `utils/player_manager.py`、`utils/data_parser.py`、`utils/players.py` | 单集、列表、多版本、S0、HTTP 外挂字幕。 |
-| 实时反馈 | `playing_feedback_*` | `utils/player_manager.py`、`utils/net_tools.py`、`utils/emby_session_api.py` | mpv 系列、暂停/恢复、间隔、服务器过滤。 |
-| 独立远程控制 | `[remote_control] enable` | `utils/remote_control_client.py`、`utils/emby_session_api.py` | 会话绑定、能力声明、Pause/Seek/Stop/Message、断线回退。 |
-| HTTP 安全 | `listen_on_localhost`、`http_server_token` | `utils/http_server.py`、`utils/http_security.py` | 回环默认、非回环 token、Bearer。 |
+**查询条数和播放器条数分开计算。** 显式长列表每次围绕起播项查询最多 200 项，保持列表顺序。`item_limit = -1` 使用 mpv 默认值 10。支持前插的 mpv 最多加入前 10 项，向后取的 10 项包含当前项。设为 `0` 时只播放当前项，仍可能查询列表。起播项无法可靠匹配时保留当前视频。
 
-## 6. 安全约束与已知边界
+以下示例只在指定服务器上，当前媒体路径含 `/shows/` 且进度超过 90% 时预取下一集。
 
-- 本地 HTTP 默认只监听回环地址。只有确有跨设备需求时才设置 `[dev] listen_on_localhost = no`，并配置至少 32 个字符的随机 `http_server_token`。
-- 本机 POST 限定为 `/embyToLocalPlayer`、`/openFolder` 和 `/shutdown`，兼容结尾斜杠，要求回环来源及 `X-ETLP-Protocol: 1`。CD2 媒体和 STRM 临时进度的读取仍分别检查客户端地址和令牌。
-- Windows 启动菜单的 `7` 和 `python utils/stop_instance.py` 通过 `POST /shutdown/` 请求关闭 ETLP；关闭接口只接受回环客户端和 `X-ETLP-Protocol: 1`，服务响应后退出 HTTP 服务并释放实例锁，不强制终止外部播放器。
-- 日志、截图或提交应省略 token、Cookie 和完整敏感路径。
-- `mix_log = yes` 应保持开启以模糊日志中的域名及密钥；排错时只提供必要片段。
-- 远程控制是当前播放器的独立会话通道，不是同步观看系统；修改它时不得引入房间状态、参与者状态或跨设备跟随语义。
-- 修改播放流程至少回归：网络模式、读取硬盘模式、单集、播放列表、`.strm`、CloudDrive2 失败回退和播放器退出后的最终进度。
-- 修改实时反馈时要分别验证实时反馈、暂停/恢复、会话识别和退出后的最终回传，不能用其中一种结果替代另一种。
-- 新增播放器不能只验证“能启动”，还要记录其开始时间、字幕、连续播放、最终进度和实时反馈支持情况。
-- 同步观看房间不属于当前应用的实现范围；需要房间、参与者管理和跨设备跟随播放时，请使用独立项目 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether)。豆瓣/Bangumi、Simkl/Trakt、聚合搜索等旁线文案也不属于当前频道验收依据；若代码重新引入相关能力，应另行设计范围和测试。
+```ini
+[playlist]
+prefetch_host = media.example.org
+prefetch_path = /shows/
+prefetch_percent = 90
+```
 
-## 7. 维护文档与 Knowledge Review
+模板中 `prefetch_percent = 100`，`prefetch_host` 留空，两者任一条件都足以关闭预取。`prefetch_path` 留空则不限制路径。启用后会尝试读取下一集前 8% 和最后 2% 的数据。读取结果直接丢弃，仍会消耗流量。从挂载盘读取的本地媒体可使用单独的路径预热设置。
 
-- 当前模块边界和数据流见 [`docs/architecture.md`](docs/architecture.md)。它只描述当前代码已实现的结构，不记录计划中的功能。
-- 已验证、可复用的排错经验见 [`docs/lessons-learned.md`](docs/lessons-learned.md)。一次性任务日志、未复现推测和未决风险不直接写入经验库。
-- 跨模块且长期有效的取舍见 [`docs/adr/README.md`](docs/adr/README.md) 及其 ADR 文件；创建前先搜索是否已有相同决策。
-- 任务结束复盘使用 [`docs/knowledge-review-template.md`](docs/knowledge-review-template.md)。实质性代码、Bug、架构或兼容性任务必须在报告中给出 `Knowledge Findings`；无新增内容时明确写“无”。
+<a id="media-options"></a>
+
+## 版本、字幕与章节
+
+- `[dev] version_prefer` 默认留空，未手选时使用第一个媒体源。需要偏好时可填 `remux, x265, web-dl`。首播按关键词顺序匹配。`[playlist] version_filter` 使用正则表达式区分剧集版本。
+- `[dev] version_prefer_for_playlist = yes` 允许在同版匹配失败时按偏好补齐，连播时会把偏好词作为正则表达式。显式播放列表保留用户选定的条目，避免自动展开其他版本。
+- `[dev] subtitle_priority` 根据字幕显示名筛选，按逗号顺序尝试，英文用小写。未手选且没有外挂字幕时也会尝试内封字幕。`sub_extract_priority` 可从其他版本选取字幕，默认留空。
+- `[dev] pretty_title = yes` 尝试生成剧名、季集号和文件名。mpv 已有内嵌章节时优先保留，否则按实际加载路径补入对应条目的 Emby 章节。
+- 可在 mpv 控制台发送 `script-message intro-start-sec 75.5` 记住片头结束位置，单位为秒。发送 `script-message intro-start-sec 0` 清除。记录按服务器、用户、剧集和季区分，重启 ETLP 后消失。已有续播位置或章节时优先使用原信息。
+
+<a id="progress"></a>
+
+## 远控与进度
+
+| 设置 | 模板值 | 控制范围 |
+| --- | --- | --- |
+| `[remote_control] enable` | `yes` | 为当前播放建立独立的 Emby 会话，接收暂停、继续、定位、停止及显示消息命令。 |
+| `[dev] playing_feedback_enable` | `yes` | 独立远控客户端未启动时的普通实时反馈。网络 STRM 等部分场景会跳过该通道。 |
+| `[dev] playing_feedback_interval` | `30` | 普通实时反馈的间隔秒数，最小 10 秒。暂停状态变化时可提前上报。 |
+| `[dev] playing_feedback_host` | 空 | 普通实时反馈的服务器关键词，留空不限制。 |
+| `[emby] update_progress` | `yes` | 退出时的普通最终回传。实时会话另有自己的结束事件。 |
+
+只想保留历史进度时，将远控和普通实时反馈都设为 `no`，保留 `update_progress = yes`。普通实时通道成功发送停止事件后不会重复补报。停止上报失败时，普通回传按设置兜底。短时间观看、时长未知或某些媒体类型可能没有最终记录。
+
+## 网络与日志
+
+这些键都在 `[dev]`。常规本机播放可以保持模板值。
+
+| 配置项 | 使用说明 |
+| --- | --- |
+| `use_system_proxy`、`script_proxy`、`player_proxy` | 默认优先读取系统 HTTP 代理。需要手动指定时把第一项设为 `no`，分别填写 Python 请求和播放器 HTTP 代理。这里不支持 SOCKS 格式。 |
+| `redirect_check_host`、`redirect_expire_minute` | 按服务器关键词预查重定向。按分钟设置过期规则，例如 `media:30; video:600`。后台定期检查，改完需重启。 |
+| `update_cdn_url` | 留空走 GitCode 优先、GitHub 备用的更新流程。自定义时使用仅含一个 `{url}` 的 HTTPS 模板，例如 `https://cdn.example.org/{url}`。 |
+| `listen_on_localhost`、`http_server_token` | 默认监听 `127.0.0.1:58000`。非回环监听要求至少 32 个字符的随机令牌，播放、打开文件夹和关闭服务仍仅允许回环 POST。 |
+| `skip_certificate_verify` | 保持 `no`，使用 HTTPS 证书校验。 |
+| `log_level`、`log_file`、`mix_log` | 默认 `INFO`，日志为 `./log.txt`。文件在启动时超过约 10 MB 会重写。`log_file` 留空只输出到控制台。`mix_log` 只遮盖部分内容。 |
+| `mpv_ipc_playlist_data` | 默认 `no`。设为 `yes` 时，通过 IPC 向 mpv 脚本发送筛选后的播放列表信息。 |
+
+浏览器的脚本启用状态、读取硬盘模式和继续观看设置由浏览器端保存。更新或替换 INI 不会重置这些设置。
+
+---
+
+[返回首页](README.md) · [架构和接口](docs/architecture.md) · [维护经验](docs/lessons-learned.md) · [更新日志](docs/CHANGELOG.md)
+
+项目基于 [kjtsune/embyToLocalPlayer](https://github.com/kjtsune/embyToLocalPlayer) 独立维护。许可与归属见 [LICENSE](LICENSE) 和 [项目说明](README.md#license)。

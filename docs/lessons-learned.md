@@ -20,6 +20,10 @@
 - 验证：`utils/emby_session_api.py`、`utils/remote_control_client.py`，以及
   `test_playstate_session_mismatch_logs_safe_reason_and_does_not_execute`。
 
+- 实时切集时，整季条目与 mpv 当前队列可能顺序不同。按源和路径匹配实际队列，
+  等待位置、文件与暂停状态确认，避免提前切换 HTTP 和 WebSocket 身份。
+  验证见 `test_remote_switch_exact_source_keeps_queue_and_confirms_loaded_state`。
+
 ## 3. 自然播放进度不是手动 Seek
 
 - 现象：轮询位置会因播放时间自然前进，直接比较相邻位置会误报跳转。
@@ -31,8 +35,7 @@
 ## 4. 本地 HTTP 接口保持窄边界
 
 - 结论：默认回环监听；非回环需要至少 32 字符 token；POST 使用精确路由和
-  `X-ETLP-Protocol: 1`；请求体有 1 MiB 上限。超出时脚本精简列表数据并保留条目顺序及所选媒体源，
-  普通日志省略查询串、token 和敏感路径。
+  `X-ETLP-Protocol: 1`；请求体有 1 MiB 上限。超出时脚本精简列表数据并保留条目顺序及所选媒体源。分享日志前要检查查询串、token 和敏感路径。
 - 验证：`utils/http_server.py`、`utils/http_security.py` 和
   `tests/test_http_server_security.py`。
 
@@ -60,10 +63,7 @@
 - 验证：`scripts/package_release.ps1`、两个频道 wrapper、`utils/update.py`、
   `tests/test_update.py`、`tests/test_release_info.py` 和用户脚本频道测试；另有干净
   临时工作区的 beta/stable ZIP smoke test。
-- 旧版兼容：旧 beta 更新器固定请求 `releases/latest/download/etlp-remote-control-beta.zip`，
-  无法自行获得新的频道更新器。stable Latest Release 暂时保留 beta ZIP 和 `.sha256` 的
-  兼容副本，用于一次性自举；兼容资产必须与当前 beta Release 的 SHA256 完全一致，旧客户端
-  升级后即可转入按频道 API 的新路径。
+- 旧版 beta 更新器曾固定请求 GitHub Latest 下的 beta 同名文件。该兼容附件用于过渡，判断当前版本请查询对应频道。详见[发布与更新](README.md#releases)。
 
 ## 7. 配置比较必须使用可信基线
 
@@ -73,6 +73,8 @@
 - 验证：`utils/config_diff.py`、`utils/update.py`。运行比较前应明确示例配置的来源，
   必要时从可信上游 revision 提取干净基线。
 
+- 读取一份 INI 后不会再合并下一份。模板把 `enable_host` 留空时，调用方传入的 `fallback=True` 仍会开启连播。HTTP 预取的 `prefetch_host` 留空则关闭预取。两处都有主机关键词，空值语义不同。验证见 `tests/test_default_config.py` 和 `tests/test_discard_prefetch.py`。
+
 ## 8. 自动化验证不等于真实客户端验收
 
 - 结论：静态检查、单元测试、实际 beta/stable ZIP smoke test 和 Emby/mpv 客户端验收
@@ -81,18 +83,12 @@
 - 验证：当前测试覆盖各模块边界；README/FUNCTIONS.md 定义了实际播放器和服务端
   支持范围，发布前仍需按任务范围执行成品或客户端验证。
 
-## 9. .strm 指针文件不能当媒体直发，CD2 回退必须读指针重定向
+## 9. CD2 网关必须区分媒体与 STRM 指针
 
-- 现象：strm 内部 URL 不带媒体后缀时，`strm_local_media_path` 推导出的本地路径
-  仍是 `.strm`；此时 CD2 云路径（若存在）也是同一份指针文本而不是媒体。旧回退
-  链在扩展名白名单处拒绝 `.strm`，CD2 解析临时失败就硬 404，表现为时好时坏。
-- 结论：`/cd2/` 回退只接受两类目标：扩展名合法且存在的本地媒体文件，或 .strm
-  指针文件内容中的首个 http(s) URL（307 重定向）。`.strm` 派生路径直接跳过 CD2
-  解析；派生媒体文件缺失时尝试同名 `.strm` 兄弟文件，因为小指针文件在冷挂载下
-  通常比大媒体文件更早可见。指针 URL 只接受绝对 http(s) 且拒绝内嵌账号密码，
-  避免把凭据带进播放器请求日志。
-- 验证：`utils/http_server.py` 的 `_send_cd2_strm_fallback` 及
-  `tests/test_clouddrive2_gateway.py` 的 `HttpGatewayRouteTests`、`StrmContentParseTests`。
+- 临时地址可以在实际 gRPC 解析前登记。排查时要看解析、回退和播放器打开文件各自的结果。
+- 已映射的媒体在解析失败时先检查允许的本地媒体文件，再尝试登记的网络回退地址，最后检查同名 STRM 指针。入口本身是指针时跳过云端媒体解析，优先使用登记的网络地址。
+- STRM 文件的内容只能用于提取有效的绝对 HTTP 或 HTTPS URL。拒绝带内嵌账号密码的 URL，不能把指针文件当成视频直发。
+- 参照 `utils/http_server.py` 中的 `_cd2_route_decision` 与 `tests/test_clouddrive2_gateway.py` 的本地、网络、指针回退和客户端绑定用例。
 
 ## 10. ETLP 启动和播放状态使用单实例约束
 

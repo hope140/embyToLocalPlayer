@@ -195,6 +195,14 @@ def get_mpv_snapshot(mpv):
     if not playback_rate > 0:
         playback_rate = 1.0
     try:
+        raw_buffering = mpv.command('get_property', 'paused-for-cache')
+    except Exception:
+        raw_buffering = False
+    if isinstance(raw_buffering, str):
+        is_buffering = raw_buffering.strip().lower() in ('1', 'true', 'yes', 'on')
+    else:
+        is_buffering = bool(raw_buffering)
+    try:
         position = float(position) if position is not None else None
     except (TypeError, ValueError):
         position = None
@@ -210,6 +218,7 @@ def get_mpv_snapshot(mpv):
         'duration_sec': max(0.0, duration) if duration is not None else None,
         'media_title': media_title,
         'playback_rate': playback_rate,
+        'is_buffering': is_buffering,
     }
 
 
@@ -225,7 +234,7 @@ def mpv_set_pause(mpv, paused):
         return False
 
 
-def mpv_seek(mpv, position_sec):
+def mpv_seek(mpv, position_sec, *, exact=False):
     """Seek to an absolute position on the current mpv instance."""
 
     if not mpv:
@@ -235,8 +244,26 @@ def mpv_seek(mpv, position_sec):
     except (TypeError, ValueError):
         return False
     try:
-        # ``seek absolute`` is understood by mpv.
-        mpv.command('seek', position_sec, 'absolute')
+        # Real-time acknowledgments check the observed position after seeking.
+        mpv.command('seek', position_sec, 'absolute+exact' if exact else 'absolute')
+        return True
+    except Exception:
+        return False
+
+
+def mpv_set_speed(mpv, speed):
+    """Set playback speed on the current mpv instance."""
+
+    if not mpv:
+        return False
+    try:
+        speed = float(speed)
+    except (TypeError, ValueError):
+        return False
+    if not (0.25 <= speed <= 4.0):
+        return False
+    try:
+        mpv.command('set_property', 'speed', speed)
         return True
     except Exception:
         return False
