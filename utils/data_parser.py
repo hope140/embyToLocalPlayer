@@ -8,7 +8,7 @@ import urllib.parse
 from utils.configs import configs, MyLogger
 from utils.emby_session_api import derive_control_device_id
 from utils.clouddrive2_gateway import maybe_register_strm_cd2_url
-from utils.net_tools import multi_thread_requests, requests_urllib, get_redirect_url
+from utils.net_tools import requests_urllib, get_redirect_url
 from utils.tools import (show_version_info, main_ep_to_title, main_ep_chapters, main_ep_intro_time, logger_setup, version_prefer_emby,
                          match_version_range, sub_via_other_media_version, force_disk_mode_by_path,
                          translate_path_by_ini, debug_beep_win32, version_prefer_for_playlist)
@@ -308,6 +308,26 @@ def _find_source_row(rows, source_id=None, item_id=None):
     return candidates[0]
 
 
+def _playlist_window(entries, data):
+    """Bound the Emby Ids query while keeping the current item and its neighbours."""
+    rows = [(entry, _identifier(entry.get('Id') or entry.get('ItemId')))
+            for entry in entries if isinstance(entry, dict)]
+    rows = [(entry, item_id) for entry, item_id in rows if item_id]
+    current = _identifier(data.get('item_id'))
+    selected = _identifier(data.get('_selected_source_item_id'))
+    index = next((i for i, (_, key) in enumerate(rows) if key == current), None)
+    if index is None and selected:
+        index = next((i for i, (_, key) in enumerate(rows) if key == selected), None)
+    limit = 200  # Avoid HTTP 414 on long explicit queues.
+    if index is None and len(rows) > limit:
+        return [], []
+    # A short explicit queue can describe an alternate item. Resolve its
+    # sources first; the player will keep only the startup item if none match.
+    start = max(0, min((index or 0) - limit // 2, len(rows) - limit))
+    window = rows[start:start + limit]
+    return [row for row, _ in window], [key for _, key in window]
+
+
 def _project_emby_playlist_items(episodes_data, playlist_info, data):
     """Project one normalized source row for each explicit playlist entry."""
 
@@ -464,27 +484,24 @@ def parse_received_data_emby(received_data):
     auth_identity = _extract_auth_identity(api_client)
     url = urllib.parse.urlparse(received_data['playbackUrl'])
     headers = received_data['request'].get('headers', {})
-    is_emby = True if '/emby/' in url.path else False
-    jellyfin_auth = headers.get('X-Emby-Authorization', headers.get('Authorization')) if not is_emby else ''
-    jellyfin_auth = [i.replace('\'', '').replace('"', '').strip().split('=')
-                     for i in jellyfin_auth.split(',')] if not is_emby else []
-    jellyfin_auth = dict((i[0], i[1]) for i in jellyfin_auth if len(i) == 2)
+    if '/emby/' not in url.path.lower():
+        raise ValueError('Expected an Emby playback URL')
 
     query = dict(urllib.parse.parse_qsl(url.query))
     query: dict
     item_id = [str(i) for i in url.path.split('/')]
     item_id = item_id[item_id.index('Items') + 1]
     media_source_id = query.get('MediaSourceId')
-    api_key = query['X-Emby-Token'] if is_emby else jellyfin_auth['Token']
+    api_key = query['X-Emby-Token']
     scheme, netloc = api_client['_serverAddress'].split('://')
-    device_id = query['X-Emby-Device-Id'] if is_emby else jellyfin_auth['DeviceId']
+    device_id = query['X-Emby-Device-Id']
     sub_index = int(query.get('SubtitleStreamIndex', -1))
     logger_setup(api_key=api_key, netloc=netloc)
 
     data = received_data['playbackData']
     media_sources = [copy.deepcopy(source) for source in _source_entries(data)]
     play_session_id = data['PlaySessionId']
-    if media_source_id and media_source_id != 'undefined': # jellyfin 10.10.6
+    if media_source_id and media_source_id != 'undefined':
         media_source_info = next(
             (source for source in media_sources
              if _identifier(source.get('Id')) == _identifier(media_source_id)),
@@ -493,7 +510,7 @@ def parse_received_data_emby(received_data):
     else:
         if not media_sources:
             media_source_info = {}
-        elif len(media_sources) > 1 and is_emby:
+        elif len(media_sources) > 1:
             try:
                 media_source_info = version_prefer_emby(media_sources)
             except (KeyError, IndexError, TypeError):
@@ -504,20 +521,18 @@ def parse_received_data_emby(received_data):
     media_source_info = media_source_info or {}
 
     source_item_id = _identifier(media_source_info.get('ItemId'))
-    selected_source_row = None
-    if is_emby:
-        playback_item = copy.deepcopy(main_ep_info)
-        playback_item['MediaSources'] = copy.deepcopy(media_sources)
-        normalized_rows = _normalize_emby_episode_items(
-            [*episodes_info, main_ep_info, playback_item]
-        )
-        selected_source_row = _find_source_row(
-            normalized_rows,
-            source_id=media_source_info.get('Id'),
-            item_id=source_item_id,
-        )
-        if source_item_id is None and selected_source_row is not None:
-            source_item_id = _identifier(selected_source_row.get('Id'))
+    playback_item = copy.deepcopy(main_ep_info)
+    playback_item['MediaSources'] = copy.deepcopy(media_sources)
+    normalized_rows = _normalize_emby_episode_items(
+        [*episodes_info, main_ep_info, playback_item]
+    )
+    selected_source_row = _find_source_row(
+        normalized_rows,
+        source_id=media_source_info.get('Id'),
+        item_id=source_item_id,
+    )
+    if source_item_id is None and selected_source_row is not None:
+        source_item_id = _identifier(selected_source_row.get('Id'))
     main_item_id = _identifier(main_ep_info.get('Id'))
     default_source = next(
         (source for source in media_sources
@@ -586,16 +601,12 @@ def parse_received_data_emby(received_data):
             # must remain a server stream and cannot inherit the default sidecar.
             strm_local_path_resolved = False
 
-    if is_emby:
-        if selected_source_row and 'Chapters' in selected_source_row:
-            chapters = main_ep_chapters(selected_source_row)
-            intro_time = main_ep_intro_time(selected_source_row)
-        elif selected_source_differs:
-            chapters = []
-            intro_time = {}
-        else:
-            chapters = main_ep_chapters(main_ep_info)
-            intro_time = main_ep_intro_time(main_ep_info)
+    if selected_source_row and 'Chapters' in selected_source_row:
+        chapters = main_ep_chapters(selected_source_row)
+        intro_time = main_ep_intro_time(selected_source_row)
+    elif selected_source_differs:
+        chapters = []
+        intro_time = {}
     else:
         chapters = main_ep_chapters(main_ep_info)
         intro_time = main_ep_intro_time(main_ep_info)
@@ -609,16 +620,11 @@ def parse_received_data_emby(received_data):
     # for the fallback Emby stream URL when MediaSource.Path is path-like.
     stream_file_path = source_path if is_strm and not is_http_source else file_path
     container = os.path.splitext(stream_file_path)[-1]
-    extra_str = '/emby' if is_emby else ''
     server_version = api_client['_serverVersion']
     stream_name = 'original' if match_version_range(server_version, ver_range='4.8.0.40-9') else 'stream'
     if media_source_info.get('Container') == 'bluray':  # emby bdmv 根据路径选播放器也够用了，先不管
         container = '.m2ts'
-    if media_source_info.get('VideoType') == 'BluRay':  # jellyfin
-        stream_name = 'main'
-        container = '.m3u8'
-        logger.info('WARNING: bluray bdmv found, may trigger transcode')
-    stream_url = f'{scheme}://{netloc}{extra_str}/videos/{item_id}/{stream_name}{container}' \
+    stream_url = f'{scheme}://{netloc}/emby/videos/{item_id}/{stream_name}{container}' \
                  f'?DeviceId={device_id}&MediaSourceId={media_source_id}' \
                  f'&PlaySessionId={play_session_id}&api_key={api_key}&Static=true'
     stream_netloc = netloc
@@ -709,14 +715,9 @@ def parse_received_data_emby(received_data):
     subtitle_disk_mode = mount_disk_mode and not use_strm_local_path
     sub_index, sub_inner_idx, sub_dict = subtitle_checker(
         media_streams, sub_index, subtitle_disk_mode, log=True)
-    sub_jellyfin_str = '' if is_emby \
-        else f'{item_id[:8]}-{item_id[8:12]}-{item_id[12:16]}-{item_id[16:20]}-{item_id[20:]}/'
     if sub_dict and sub_inner_idx == 0:
-        sub_emby_str = f'/{media_source_id}' if is_emby else ''
-        # sub_data = media_source_info['MediaStreams'][sub_index]
-        fallback_sub = f'{extra_str}/videos/{sub_jellyfin_str}{item_id}{sub_emby_str}/Subtitles' \
+        fallback_sub = f'/emby/videos/{item_id}/{media_source_id}/Subtitles' \
                        f'/{sub_index}/0/Stream.{sub_dict["Codec"]}?api_key={api_key}'
-        # pot 240618 不支持 emby DeliveryUrl 的 vtt 格式，实际是 srt。
         sub_delivery_url = sub_dict['Codec'] not in ('sup', 'srt') and sub_dict.get('DeliveryUrl') or fallback_sub
     else:
         sub_delivery_url = None
@@ -726,8 +727,7 @@ def parse_received_data_emby(received_data):
                 main_ep_info.get('MediaSources') or []):
             _sub_source_id, _sub_index, _sub_codec = list(sub_all_match.values())[0]
             if not sub_all_match.get(media_source_id):
-                sub_emby_str = f'/{_sub_source_id}' if is_emby else ''
-                sub_delivery_url = f'{extra_str}/videos/{sub_jellyfin_str}{item_id}{sub_emby_str}/Subtitles' \
+                sub_delivery_url = f'/emby/videos/{item_id}/{_sub_source_id}/Subtitles' \
                                    f'/{_sub_index}/0/Stream.{_sub_codec}?api_key={api_key}'
                 logger.info(f'other version sub found, url={sub_delivery_url}')
     sub_file = f'{scheme}://{netloc}{sub_delivery_url}' if sub_delivery_url else None
@@ -749,9 +749,7 @@ def parse_received_data_emby(received_data):
 
     seek = query['StartTimeTicks']
     start_sec = int(seek) // (10 ** 7) if seek else 0
-    server = 'emby' if is_emby else 'jellyfin'
 
-    fake_name = os.path.splitdrive(file_path)[1].replace('/', '__').replace('\\', '__')
     try:
         total_sec = int(media_source_info.get('RunTimeTicks', 0)) // 10 ** 7 or 3600 * 24
     except (TypeError, ValueError):
@@ -767,7 +765,7 @@ def parse_received_data_emby(received_data):
         size = 0
 
     result = dict(
-        server=server,
+        server='emby',
         mount_disk_mode=mount_disk_mode,
         api_key=api_key,
         scheme=scheme,
@@ -781,14 +779,12 @@ def parse_received_data_emby(received_data):
         # Keep the browser identity for media URLs, but expose a deterministic
         # per-playback control identity for the optional remote-control client.
         browser_device_id=device_id,
-        remote_control_device_id=derive_control_device_id(device_id, play_session_id)
-        if is_emby else '',
+        remote_control_device_id=derive_control_device_id(device_id, play_session_id),
         headers=headers,
         item_id=item_id,
         media_source_id=media_source_id,
         file_path=file_path,
         stream_url=stream_url,
-        fake_name=fake_name,
         position=position,
         total_sec=total_sec,
         user_id=user_id,
@@ -821,170 +817,32 @@ def parse_received_data_emby(received_data):
     return result
 
 
-def parse_received_data_plex(received_data):
-    extra_data = received_data.get('extraData', {})
-    show_version_info(extra_data=extra_data)
-    mount_disk_mode = True if received_data['mountDiskEnable'] == 'true' else False
-    url = urllib.parse.urlparse(received_data['playbackUrl'])
-    query = dict(urllib.parse.parse_qsl(url.query))
-    query: dict
-    api_key = query['X-Plex-Token']
-    client_id = query['X-Plex-Client-Identifier']
-    front_end_ver = query['X-Plex-Version']
-    netloc = url.netloc
-    scheme = url.scheme
-    logger_setup(api_key=api_key, netloc=netloc)
-    metas = received_data['playbackData']['MediaContainer']['Metadata']
-    _file = metas[0]['Media'][0]['Part'][0]['file']
-    mount_disk_mode = True if force_disk_mode_by_path(_file) else mount_disk_mode
-    base_info_dict = dict(
-        server='plex',
-        mount_disk_mode=mount_disk_mode,
-        api_key=api_key,
-        scheme=scheme,
-        netloc=netloc,
-        client_id=client_id,
-        server_version=f'?;front_end/{front_end_ver}'
-    )
-    res_list = []
-    meta_error = False
-    title_trans = configs.media_title_translate(get_trans=True)
-    for _index, meta in enumerate(metas):
-        res = base_info_dict.copy()
-        data = meta['Media'][0]
-        item_id = data['id']
-        duration = data.get('duration')
-        if not duration:
-            duration = 10 ** 12
-            if not meta_error:
-                meta_error = True
-                logger.info('plex: some metadata missing, external subtitles and other functions may not work')
-        file_path = data['Part'][0]['file']
-        size = data['Part'][0]['size']
-        stream_path = data['Part'][0]['key']
-        stream_url = f'{scheme}://{netloc}{stream_path}?download=0&X-Plex-Token={api_key}'
-        sub_dict_list = [i for i in data['Part'][0].get('Stream', []) if i.get('streamType') == 3 and i.get('key')]
-        sub_selected = None
-        sub_key = None
-        if _index == 0:
-            if sub_selected := [i for i in sub_dict_list if i.get('selected')]:
-                sub_key = sub_selected[0].get('key')
-        if (_index == 0 and not sub_selected) or _index != 0:
-            for _sub in sub_dict_list:
-                _sub['order'] = configs.check_str_match(
-                    (_sub.get('title', '') + ',' + _sub['displayTitle']).lower(),
-                    'dev', 'subtitle_priority', log=False, order_only=True)
-            sub_dict_list = [i for i in sub_dict_list if i['order'] != 0]
-            sub_dict = sub_dict_list[0] if sub_dict_list else {}
-            sub_key = sub_dict.get('key')
-        sub_file = f'{scheme}://{netloc}{sub_key}?download=0&X-Plex-Token={api_key}' \
-            if not mount_disk_mode and sub_key else None
-        media_path = translate_path_by_ini(file_path) if mount_disk_mode else stream_url
-        basename = os.path.basename(file_path)
-        media_basename = os.path.basename(media_path)
-        title = meta.get('title', basename)
-        media_title = title if title == basename else f'{title} | {basename}'
-        if title_trans:
-            media_title = media_title.translate(title_trans)
-
-        seek = meta.get('viewOffset')
-        rating_key = meta['ratingKey']
-        start_sec = int(seek) // (10 ** 3) if seek and not query.get('extrasPrefixCount') else 0
-
-        fake_name = os.path.splitdrive(file_path)[1].replace('/', '__').replace('\\', '__')
-        total_sec = duration // (10 ** 3)
-        position = start_sec / total_sec
-
-        provider_ids = [tuple(i['id'].split('://')) for i in meta['Guid']] if meta.get('Guid') else []
-        provider_ids = {k.title(): v for (k, v) in provider_ids}
-
-        trakt_emby_ver_dict = dict(
-            Type=meta['type'],
-            ProviderIds=provider_ids
-        )
-
-        playlist_diff_dict = dict(
-            basename=basename,
-            media_basename=media_basename,
-            item_id=item_id,  # 视频流的 ID
-            file_path=file_path,
-            stream_url=stream_url,
-            media_path=media_path,
-            fake_name=fake_name,
-            total_sec=total_sec,
-            sub_file=sub_file,
-            index=meta['index'] if meta['type'] == 'episode' else _index,  # 可能会有小数点吗
-            size=size
-        )
-
-        other_info_dict = dict(
-            start_sec=start_sec,
-            media_title=media_title,
-            duration=duration,
-            rating_key=rating_key,
-            position=position,
-        )
-        res.update(trakt_emby_ver_dict)
-        res.update(playlist_diff_dict)
-        res.update(other_info_dict)
-        res_list.append(res)
-
-    result = res_list[0].copy()
-    result['list_eps'] = res_list
-    return result
-
-
-def list_episodes_plex(data: dict):
-    result = data['list_eps']
-    if not data['sub_file'] or data['mount_disk_mode']:
-        return result
-
-    scheme = data['scheme']
-    netloc = data['netloc']
-    api_key = data['api_key']
-
-    key_url_dict = {
-        ep['rating_key']: f'{scheme}://{netloc}/library/metadata/{ep["rating_key"]}?X-Plex-Token={api_key}'
-        for ep in result if not ep['sub_file']}
-    key_sub_dict = multi_thread_requests(key_url_dict, get_json=True)
-    logger.info(f'send {len(key_url_dict)} requests to check subtitles')
-
-    for ep in result:
-        if ep['sub_file']:
-            continue
-        streams = key_sub_dict[ep['rating_key']]['MediaContainer']['Metadata'][0]['Media'][0]['Part'][0]['Stream']
-        sub_path = [s['key'] for s in streams if s.get('key')
-                    and configs.check_str_match(s.get('displayTitle'), 'playlist', 'subtitle_priority', log=False)]
-        sub_file = f'{scheme}://{netloc}{sub_path[0]}?download=0&X-Plex-Token={api_key}' if sub_path else None
-        ep['sub_file'] = sub_file
-    return result
-
-
 def list_episodes(data: dict):
-    if data['server'] == 'plex':
-        return list_episodes_plex(data)
+    if data.get('server') != 'emby':
+        raise ValueError('Expected Emby playback data')
     scheme = data['scheme']
     netloc = data['netloc']
     api_key = data['api_key']
     user_id = data['user_id']
     mount_disk_mode = data['mount_disk_mode']
-    extra_str = '/emby' if data['server'] == 'emby' else ''
     device_id, play_session_id = data['device_id'], data['play_session_id']
 
     params = {'X-Emby-Token': api_key, }
     headers = {'accept': 'application/json', }
     headers.update(data['headers'])
-    fields = 'MediaSources,Path,ProviderIds,Chapters'
-    if data['server'] == 'emby':
-        fields += ',AlternateMediaSources'
+    fields = 'MediaSources,Path,AlternateMediaSources,Chapters'
 
     playlist_info = data.get('playlist_info')
-    playlist_info and logger.info('playlist_info found, skip version filter and pretty title')
+    if playlist_info:
+        playlist_info, playlist_ids = _playlist_window(playlist_info, data)
+        if not playlist_info:
+            logger.info('disable playlist: current item missing from explicit queue')
+            return [data.copy()]
     main_ep_info = data.get('main_ep_info') or requests_urllib(
-        f'{scheme}://{netloc}{extra_str}/Users/{user_id}/Items/{data["item_id"]}',
+        f'{scheme}://{netloc}/emby/Users/{user_id}/Items/{data["item_id"]}',
         params=params, headers=headers, get_json=True)
 
-    def fill_data_type_provider_ids(): # sync trakt required
+    def current_item_with_chapters():
         fallback_data = data.copy()
         selected_source_differs = bool(data.get('_selected_source_differs'))
         if not selected_source_differs:
@@ -1005,11 +863,10 @@ def list_episodes(data: dict):
 
     # if video is movie
     if not playlist_info and 'SeasonId' not in main_ep_info:
-        return [fill_data_type_provider_ids()]
+        return [current_item_with_chapters()]
     season_id = main_ep_info.get('SeasonId')
     stream_name = 'original' if match_version_range(data['server_version'], ver_range='4.8.0.40-9') else 'stream'
 
-    main_ep_basename = data['basename']
     is_strm = data['is_strm']
     is_http_source = data['is_http_source']
     strm_direct = data['strm_direct']
@@ -1047,13 +904,6 @@ def list_episodes(data: dict):
             source = chapter_info_by_item_id.get(str(item_id)) if item_id is not None else None
         source = source if isinstance(source, dict) else {}
         return main_ep_chapters(source), main_ep_intro_time(source)
-
-    def strm_file_name_sync(_file_path, episodes_data):
-        # Keep each episode's Item.Path as the STRM sidecar identity.  A
-        # MediaSource.Path can be the inner media path on newer Emby
-        # versions, so copying it here would lose the local sidecar anchor.
-        return episodes_data
-
 
     def version_filter(file_path, episodes_data):
         if playlist_info:
@@ -1326,14 +1176,13 @@ def list_episodes(data: dict):
             item_mount_disk_mode = False
         if item_is_strm and not strm_direct and not use_strm_local_path:
             item_mount_disk_mode = False
-        fake_name = os.path.splitdrive(file_path)[1].replace('/', '__').replace('\\', '__')
         item_id = item.get('Id') or source_info.get('ItemId') or data.get('item_id', '')
         item_chapters, item_intro = item_chapters_and_intro(item)
         # Keep the STRM sidecar for identity, but retain the inner source
         # suffix for the fallback Emby stream URL when it is path-like.
         stream_file_path = source_path if item_is_strm and not item_is_http_source else file_path
         container = os.path.splitext(stream_file_path)[-1]
-        stream_url = f'{scheme}://{netloc}{extra_str}/videos/{item_id}/{stream_name}{container}' \
+        stream_url = f'{scheme}://{netloc}/emby/videos/{item_id}/{stream_name}{container}' \
                      f'?DeviceId={device_id}&MediaSourceId={media_source_id}' \
                      f'&PlaySessionId={play_session_id}&api_key={api_key}&Static=true'
         item_is_http_direct_strm = (
@@ -1424,12 +1273,10 @@ def list_episodes(data: dict):
         result.pop('intro_start', None)
         result.pop('intro_end', None)
         result['Type'] = item.get('Type', 'Episode')
-        result['ProviderIds'] = item.get('ProviderIds', {})
         result['ParentIndexNumber'] = item.get('ParentIndexNumber')
-        if not playlist_info:
-            result['SeriesId'] = item.get('SeriesId')
-            result['SeasonId'] = season_id
-        if basename != main_ep_basename and not is_current_source:
+        result['SeriesId'] = item.get('SeriesId')
+        result['SeasonId'] = item.get('SeasonId') or (season_id if not playlist_info else None)
+        if not is_current_source:
             for none_key in ['start_sec', 'main_ep_info', 'episodes_info']:
                 result[none_key] = None
         if is_current_source:
@@ -1444,11 +1291,10 @@ def list_episodes(data: dict):
             file_path=file_path,
             stream_url=stream_url,
             media_path=media_path,
-            fake_name=fake_name,
             total_sec=total_sec,
             sub_file=sub_file,
             index=index,
-            size=size,  # Jellyfin strm 没有这个键
+            size=size,
             media_title=media_title,
             chapters=item_chapters,
             intro_start=item_intro.get('intro_start'),
@@ -1469,7 +1315,6 @@ def list_episodes(data: dict):
             # when a later exact item row supplies a different sidecar name.
             result['basename'] = data.get('basename', result['basename'])
             result['media_title'] = data.get('media_title', result['media_title'])
-            result['fake_name'] = data.get('fake_name', result['fake_name'])
             if data.get('start_sec') is not None:
                 result['start_sec'] = data['start_sec']
             result['main_ep_info'] = data.get('main_ep_info', result['main_ep_info'])
@@ -1477,36 +1322,20 @@ def list_episodes(data: dict):
         return result
 
     if playlist_info:
-        # jellyfin 花絮 疑似也会被当作播放列表数据。
-        def chunk_list(lst, chunk_size):
-            for i in range(0, len(lst), chunk_size):
-                yield lst[i:i + chunk_size]
-        # 限制随机播放列表条目数量避免 HTTP Error 414: URI Too Long
-        ids = [ep['Id'] for ep in playlist_info][:200]
-        _eps_parts = []
-        for _ids in chunk_list(ids, 200):
-            params.update({'Fields': fields,
-                           'Ids': ','.join(_ids), })
-            _episodes = requests_urllib(
-                f'{scheme}://{netloc}{extra_str}/Users/{user_id}/Items',
-                params=params, headers=headers, get_json=True)
-            _eps_parts.append(_episodes)
-        episodes = _eps_parts[0]
-        if len(_eps_parts) > 1:
-            for _part in _eps_parts[1:]:
-                episodes['Items'].extend(_part['Items'])
-            logger.info(f'playlist_info items count: {len(ids)}, may too large')
-
+        params.update({'Fields': fields, 'Ids': ','.join(playlist_ids)})
+        episodes = requests_urllib(
+            f'{scheme}://{netloc}/emby/Users/{user_id}/Items',
+            params=params, headers=headers, get_json=True)
     else:
         params.update({'Fields': fields,
                        'SeasonId': season_id, })
         series_id = main_ep_info.get('SeriesId')
-        if not season_id:  # Jellyfin 10.10.7 未知季: mainEpInfo 缺失季 id，导致请求失败。10.9.11 10.11.1 正常。
+        if not season_id:
             season_id = series_id
             del params['SeasonId']
             logger.info('playlist: season_id not found fallback to series_id, may leak error')
         # 改用 season_id，避免S0命名不规范导致美化标题失败，不知道会不会影响S0混播。
-        url = f'{scheme}://{netloc}{extra_str}/Shows/{season_id}/Episodes'
+        url = f'{scheme}://{netloc}/emby/Shows/{season_id}/Episodes'
         episodes = requests_urllib(url, params=params, headers=headers, get_json=True)
     # ``MediaSources`` carries the authoritative duration/size for synthetic
     # alternate rows; item-level RuntimeTicks may be omitted for non-admins.
@@ -1514,15 +1343,10 @@ def list_episodes(data: dict):
     if not isinstance(raw_items, list):
         raw_items = []
     raw_items = [item for item in raw_items if isinstance(item, dict)]
-    if data['server'] == 'emby':
-        if playlist_info:
-            episodes = _project_emby_playlist_items(
-                raw_items, playlist_info, data)
-        else:
-            episodes = _normalize_emby_episode_items(raw_items)
+    if playlist_info:
+        episodes = _project_emby_playlist_items(raw_items, playlist_info, data)
     else:
-        # Jellyfin keeps its original item/source shape; never flatten it here.
-        episodes = [copy.deepcopy(item) for item in raw_items]
+        episodes = _normalize_emby_episode_items(raw_items)
     eps_error = []
     for item in episodes:
         source = _row_source(item)
@@ -1548,7 +1372,7 @@ def list_episodes(data: dict):
         if _identifier(_row_source(item).get('Id')) is not None
         and _source_path(_row_source(item)) is not None
     ]
-    if playlist_info and data['server'] == 'emby' and current_source_id:
+    if playlist_info and current_source_id:
         current_item_id = _identifier(data.get('item_id'))
         current_entry_present = any(
             isinstance(entry, dict)
@@ -1562,7 +1386,7 @@ def list_episodes(data: dict):
         if current_entry_present and not current_row_present:
             logger.info('disable playlist: selected playlist source is unavailable')
             return [data.copy()]
-    if (data['server'] == 'emby' and not playlist_info and current_source_id
+    if (not playlist_info and current_source_id
             and not any(
                 _identifier(_row_source(item).get('Id')) == current_source_id
                 for item in episodes
@@ -1571,15 +1395,14 @@ def list_episodes(data: dict):
         return [data.copy()]
     if not episodes:
         logger.info('disable playlist: no playable episode source rows')
-        if data['server'] == 'emby' and current_source_id:
+        if current_source_id:
             return [data.copy()]
-        return [fill_data_type_provider_ids()]
-    episodes = strm_file_name_sync(data['file_path'], episodes)
-    episodes = version_filter(data['file_path'], episodes) if data['server'] == 'emby' else episodes
+        return [current_item_with_chapters()]
+    episodes = version_filter(data['file_path'], episodes)
     episodes = [parse_item(i, o) for (o, i) in enumerate(episodes)]
 
     if not episodes:
-        return [fill_data_type_provider_ids()]
+        return [current_item_with_chapters()]
 
     if title_intro_map_fail:
         debug_beep_win32()

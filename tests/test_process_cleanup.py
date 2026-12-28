@@ -1,4 +1,3 @@
-import json
 import os
 from pathlib import Path
 import shutil
@@ -13,7 +12,6 @@ from unittest import mock
 
 import embyToLocalPlayer as launcher
 import utils.tools as tools
-import utils.windows_tool as windows_tool
 
 
 class WindowsProcessCleanupTests(unittest.TestCase):
@@ -21,19 +19,16 @@ class WindowsProcessCleanupTests(unittest.TestCase):
         instance_lock = mock.Mock()
         instance_lock.acquire.return_value = False
         service_modules = {
-            'utils.downloader': SimpleNamespace(prefetch_resume_tv=mock.Mock()),
             'utils.http_server': SimpleNamespace(run_server=mock.Mock()),
             'utils.net_tools': SimpleNamespace(
                 check_redirect_cache_expired_loop=mock.Mock()),
         }
         with mock.patch.object(launcher.os, 'chdir'), \
                 mock.patch.object(launcher, 'InstanceLock', return_value=instance_lock), \
-                mock.patch.object(tools, 'clean_tmp_dir') as clean, \
                 mock.patch.object(tools.configs, 'necessary_setting_when_server_start') as config, \
                 mock.patch.dict(sys.modules, service_modules):
             self.assertEqual(launcher.main(), 1)
 
-        clean.assert_not_called()
         config.assert_not_called()
         service_modules['utils.http_server'].run_server.assert_not_called()
         instance_lock.release.assert_not_called()
@@ -50,13 +45,11 @@ class WindowsProcessCleanupTests(unittest.TestCase):
                 mock.patch.object(tools.configs, 'cwd', 'test-cwd'), \
                 mock.patch.object(tools.configs, 'print_version'), \
                 mock.patch.object(launcher, 'InstanceLock', return_value=instance_lock), \
-                mock.patch.object(tools, 'clean_tmp_dir', side_effect=lambda: mark('clean')), \
                 mock.patch.object(tools.configs, 'necessary_setting_when_server_start',
                                   side_effect=lambda: mark('config')), \
                 mock.patch.object(launcher.threading, 'Thread') as thread_cls, \
                 mock.patch.object(tools, 'MyLogger', return_value=mock.Mock()), \
                 mock.patch.dict(sys.modules, {
-                    'utils.downloader': SimpleNamespace(prefetch_resume_tv=mock.Mock()),
                     'utils.http_server': SimpleNamespace(
                         run_server=mock.Mock(
                             side_effect=OSError(10048, 'address already in use'))),
@@ -70,16 +63,16 @@ class WindowsProcessCleanupTests(unittest.TestCase):
         kill.assert_not_called()
         instance_lock.acquire.assert_called_once_with()
         instance_lock.release.assert_called_once_with()
-        self.assertLess(events.index('lock'), events.index('clean'))
-        self.assertLess(events.index('clean'), events.index('config'))
-        self.assertEqual(thread_cls.call_count, 2)
+        self.assertLess(events.index('lock'), events.index('config'))
+        thread_cls.assert_called_once()
+        self.assertEqual(thread_cls.call_args.kwargs['daemon'], True)
 
     def test_service_import_failure_releases_instance_lock(self):
         instance_lock = mock.Mock()
         instance_lock.acquire.return_value = True
         with mock.patch.object(launcher, 'InstanceLock', return_value=instance_lock), \
                 mock.patch.dict(sys.modules, {
-                    'utils.downloader': SimpleNamespace(),
+                    'utils.http_server': SimpleNamespace(),
                 }):
             with self.assertRaises(ImportError):
                 launcher.main()
@@ -102,7 +95,7 @@ class WindowsProcessCleanupTests(unittest.TestCase):
                 'class RecordServiceImports(importlib.abc.MetaPathFinder):\n'
                 '    _TARGETS = frozenset({\n'
                 "        'utils.configs', 'utils.dependency_bootstrap',\n"
-                "        'utils.downloader', 'utils.http_server',\n"
+                "        'utils.prefetch', 'utils.http_server',\n"
                 "        'utils.net_tools', 'utils.tools',\n"
                 '    })\n'
                 '\n'
@@ -185,7 +178,7 @@ enable = yes
 auto_resume = yes
 cache_path = {cache_value}
 read_only = no
-speed_limit = 0
+speed_limit = legacy_unused_setting
 http_poxy =
 
 [dev]
@@ -193,8 +186,8 @@ listen_on_localhost = yes
 use_system_proxy = no
 log_level = ERROR
 log_file =
-server_data_group =
-prefetch_conf =
+server_data_group = ignored
+prefetch_conf = ignored
 redirect_expire_minute =
 
 [clouddrive2]
@@ -232,7 +225,7 @@ original_thread_start = threading.Thread.start
 
 def recording_thread_start(self, *args, **kwargs):
     target_name = getattr(getattr(self, '_target', None), '__name__', '')
-    if target_name in ('update_db_loop', 'resume_or_pause'):
+    if target_name in ('update_db_loop', 'resume_or_pause', 'prefetch_resume_tv', 'check_redirect_cache_expired_loop'):
         mark('thread:' + target_name)
     return original_thread_start(self, *args, **kwargs)
 
@@ -375,8 +368,11 @@ runpy.run_path(sys.argv[1], run_name='__main__')
 
                 events = marker.read_text(encoding='utf-8').splitlines()
                 self.assertEqual(events.count('http-started'), 2)
-                self.assertIn('thread:update_db_loop', events)
-                self.assertIn('thread:resume_or_pause', events)
+                self.assertEqual(events.count('thread:check_redirect_cache_expired_loop'), 2)
+                self.assertNotIn('thread:update_db_loop', events)
+                self.assertNotIn('thread:resume_or_pause', events)
+                self.assertNotIn('thread:prefetch_resume_tv', events)
+                self.assertEqual(list((root / 'cache').iterdir()), [])
                 self._assert_default_lock_released(runtime_temp)
             finally:
                 if process is not None and process.poll() is None:
@@ -407,90 +403,12 @@ runpy.run_path(sys.argv[1], run_name='__main__')
                     process.terminate()
                     process.communicate(timeout=2)
 
-    def test_process_image_name_excludes_embedded_mpv_from_electron(self):
-        processes = [
-            {
-                'ProcessId': 101,
-                'Name': 'electron.exe',
-                'ExecutablePath': r'C:\Emby Theater\electron.exe',
-                'CommandLine': r'"C:\Emby Theater\electron.exe" C:\Emby Theater\mpv\mpv.exe',
-            },
-            {
-                'ProcessId': 102,
-                'Name': 'mpv.exe',
-                'ExecutablePath': r'C:\Program140\mpv\mpv.exe',
-                'CommandLine': r'"C:\Program140\mpv\mpv.exe" --idle',
-            },
-            {
-                'ProcessId': 103,
-                'Name': 'mpc-hc64.exe',
-                'ExecutablePath': r'C:\MPC-HC\mpc-hc64.exe',
-                'CommandLine': r'"C:\MPC-HC\mpc-hc64.exe"',
-            },
-            {
-                'ProcessId': 104,
-                'Name': 'mpc.exe',
-                'ExecutablePath': r'C:\MPC\mpc.exe',
-                'CommandLine': r'"C:\MPC\mpc.exe"',
-            },
-            {
-                'ProcessId': 105,
-                'Name': 'vlc.exe',
-                'ExecutablePath': r'C:\VLC\vlc.exe',
-                'CommandLine': r'"C:\VLC\vlc.exe"',
-            },
-            {
-                'ProcessId': 106,
-                'Name': 'PotPlayerMini64.exe',
-                'ExecutablePath': r'C:\PotPlayer\PotPlayerMini64.exe',
-                'CommandLine': r'"C:\PotPlayer\PotPlayerMini64.exe"',
-            },
-            {
-                'ProcessId': 107,
-                'Name': 'python.exe',
-                'ExecutablePath': r'C:\Python\python.exe',
-                'CommandLine': r'python.exe "F:\\embyToLocalPlayer\\embyToLocalPlayer.py"',
-            },
-            {
-                'ProcessId': 108,
-                'Name': 'helper.exe',
-                'ExecutablePath': r'C:\Helper\helper.exe',
-                'CommandLine': r'helper.exe C:\\mpv\\mpv.exe',
-            },
-        ]
-        completed = SimpleNamespace(returncode=0, stdout=json.dumps(processes))
-
-        with mock.patch.object(windows_tool.subprocess, 'run', return_value=completed):
-            result = windows_tool.list_pid_and_cmd(
-                name_re=r'embyToLocalPlayer\.py(?=["\s]|$)',
-                executable_names=windows_tool.WINDOWS_PLAYER_EXECUTABLE_NAMES,
-            )
-
-        self.assertEqual({pid for pid, _ in result}, {102, 103, 104, 105, 106, 107})
-        self.assertNotIn(101, {pid for pid, _ in result})
-        self.assertNotIn(108, {pid for pid, _ in result})
-
-    def test_current_and_parent_processes_remain_protected(self):
-        candidates = [
-            (100, 'current'),
-            (101, 'parent'),
-            (102, 'old player'),
-        ]
-        with mock.patch.object(tools.os, 'name', 'nt'), \
-                mock.patch.object(tools.os, 'getpid', return_value=100), \
-                mock.patch.object(tools.os, 'getppid', return_value=101), \
-                mock.patch('utils.windows_tool.list_pid_and_cmd', return_value=candidates) as list_processes, \
-                mock.patch.object(tools.os, 'kill') as kill, \
-                mock.patch.object(tools.time, 'sleep'):
-            tools.kill_multi_process(
-                name_re=r'embyToLocalPlayer\.py',
-                executable_names={'mpv.exe'},
-            )
-
-        list_processes.assert_called_once_with(
-            r'embyToLocalPlayer\.py', executable_names={'mpv.exe'}
-        )
-        kill.assert_called_once_with(102, tools.signal.SIGABRT)
+    def test_startup_contains_no_process_enumeration_or_kill_helpers(self):
+        self.assertFalse(hasattr(tools, 'kill_multi_process'))
+        self.assertNotIn('os.kill(', Path(tools.__file__).read_text(encoding='utf-8'))
+        windows = (Path(tools.__file__).parent / 'windows_tool.py').read_text(encoding='utf-8')
+        self.assertNotIn('list_pid_and_cmd', windows)
+        self.assertNotIn('Get-CimInstance', windows)
 
 
 if __name__ == '__main__':

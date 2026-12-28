@@ -1,6 +1,5 @@
 import json
 import os
-import tempfile
 import threading
 import unittest
 from unittest import mock
@@ -15,7 +14,6 @@ class _FakeMpv:
         self.set_chapters = []
         self.chapter_event = threading.Event()
         self.callbacks = {}
-        self.is_iina = False
         self.is_mpvnet = False
 
     def on_event(self, name):
@@ -103,6 +101,66 @@ class MpvStartupArgumentTests(unittest.TestCase):
     def test_autocreate_playlist_is_disabled_for_etlp_managed_playlist(self):
         command = self._start_and_get_command({'use_strm_cd2_url': True})
         self.assertIn('--autocreate-playlist=no', command)
+
+    def test_managed_player_does_not_idle_after_the_last_file(self):
+        for cd2 in (False, True):
+            with self.subTest(cd2=cd2):
+                command = self._start_and_get_command({'use_strm_cd2_url': cd2})
+                self.assertEqual([arg for arg in command if arg.startswith('--idle=')], ['--idle=once'])
+
+    def test_mpvnet_uses_ipc_for_external_subtitles(self):
+        player = _FakeMpv('ep.mkv')
+        player.command = mock.Mock(wraps=player.command)
+        command = ['MPVNET.EXE', 'ep.mkv']
+        with mock.patch.object(players.subprocess, 'Popen'), \
+                mock.patch.object(players, 'activate_window_by_pid'), \
+                mock.patch.object(players, 'init_player_instance', return_value=player):
+            result = players.mpv_player_start(command, sub_file='ep.srt', media_title='Episode',
+                                              mount_disk_mode=True, data={})
+        self.assertIs(result['mpv'], player)
+        self.assertTrue(player.is_mpvnet)
+        self.assertIn('--auto-load-folder=no', command)
+        self.assertNotIn('--autocreate-playlist=no', command)
+        self.assertIn('--idle=once', command)
+        self.assertFalse(any(arg.startswith('--sub-files-toggle') for arg in command))
+        player.command.assert_any_call('sub-add', 'ep.srt')
+
+    def test_initial_intro_accounts_for_time_to_connect_without_overriding_resume_or_seek(self):
+        for pos, start, chapters, expected in (
+                (1.25, 0, [], True), (1.25, 1, [], False), (12.0, 0, [], False),
+                (1.25, 0, [{'title': 'Chapter', 'time': 0}], False)):
+            with self.subTest(position=pos, start=start, chapters=chapters):
+                player = _FakeMpv('episode.mkv')
+                data = dict(netloc='emby.example', user_id='u', SeriesId='series', SeasonId='season',
+                            chapters=chapters)
+                original = player.command
+
+                def command(name, *args):
+                    if name == 'get_property' and args == ('duration',):
+                        return 1800
+                    if name == 'get_property' and args == ('time-pos',):
+                        return pos
+                    return original(name, *args)
+
+                player.command = mock.Mock(side_effect=command)
+                with mock.patch.object(players.subprocess, 'Popen'), \
+                        mock.patch.object(players, 'activate_window_by_pid'), \
+                        mock.patch.object(players, 'init_player_instance', return_value=player), \
+                        mock.patch.object(players.time, 'monotonic', side_effect=[100.0, 101.3]), \
+                        mock.patch.dict(players._intro_offsets, {players._intro_key(data): 75.5}, clear=True):
+                    players.mpv_player_start(['mpv.exe', 'episode.mkv'], start_sec=start,
+                                             media_title='Episode', mount_disk_mode=True, data=data)
+                seeks = [call.args for call in player.command.call_args_list if call.args[0] == 'seek']
+                self.assertEqual(seeks, [('seek', 75.5, 'absolute')] if expected else [])
+
+    def test_failed_ipc_with_remembered_speed_waits_for_player_exit(self):
+        with mock.patch.object(players.subprocess, 'Popen') as start, \
+                mock.patch.object(players, 'activate_window_by_pid'), \
+                mock.patch.object(players, 'init_player_instance', return_value=None), \
+                mock.patch.dict(players.mpv_play_speed, {'Movie': 1.5}):
+            self.assertEqual(players.mpv_player_start(
+                ['mpv.exe', 'movie.mkv'], media_title='Movie', data={}), {'mpv': None})
+        start.return_value.wait.assert_called_once_with()
 
     def test_ipc_playlist_debug_data_redacts_paths_commands_urls_and_headers(self):
         payload = {
@@ -197,7 +255,7 @@ class MpvChapterPlaybackTests(unittest.TestCase):
         self.assertIn(players._mpv_path_key(startup), mpv._etlp_chapters_by_path)
         self.assertIn(players._mpv_path_key(refreshed), mpv._etlp_chapters_by_path)
 
-        # The actual startup command can instead point to a GUI cache file.
+        # The actual startup command can instead point to a mounted file.
         # The later parser response still contains only the gateway URLs.
         mpv = _FakeMpv(os.path.abspath('cache/ep-1.mkv'))
         mpv._etlp_startup_media_path = mpv.path
@@ -206,6 +264,116 @@ class MpvChapterPlaybackTests(unittest.TestCase):
             players.playlist_add_mpv(mpv, data, limit=1)
             self.assertTrue(mpv.chapter_event.wait(1))
         self.assertEqual(mpv.native_chapters, episodes[0]['chapters'])
+
+    def test_same_basename_and_title_use_selected_source_and_unique_mpv_titles(self):
+        episodes = [
+            dict(basename='movie.mkv', media_path=f'/{i}/movie.mkv',
+                 item_id=str(i), media_source_id=f's{i}', media_title='movie.mkv',
+                 mount_disk_mode=True, chapters=[], sub_file=None)
+            for i in range(3)
+        ]
+        original = [item.copy() for item in episodes]
+        current = episodes[1].copy()
+        mpv = _PlaylistFakeMpv(current['media_path'])
+        playlist = players.playlist_add_mpv(mpv, current, eps_data=episodes)
+        self.assertTrue(mpv.playlist_done.wait(2))
+        self.assertEqual([ep['item_id'] for ep in playlist.values() if ep.get('is_start_file')], ['1'])
+        self.assertEqual([playlist[key]['item_id'] for key in mpv.mpv_playlist_titles], ['0', '1', '2'])
+        self.assertEqual(mpv.mpv_playlist_titles[1], 'movie.mkv')
+        self.assertEqual({args[0] for args in mpv.load_calls}, {'/0/movie.mkv', '/2/movie.mkv'})
+        self.assertEqual([ep['media_title'] for ep in episodes],
+                         [ep['media_title'] for ep in original])
+
+    def test_mismatched_source_in_playlist_keeps_startup_as_single_item(self):
+        data = dict(basename='same.mkv', media_path='A', item_id='one',
+                    media_source_id='src-a', media_title='A', mount_disk_mode=True,
+                    chapters=[], sub_file=None)
+        mpv = _PlaylistFakeMpv('A')
+        playlist = players.playlist_add_mpv(mpv, data, eps_data=[
+            dict(data, media_source_id='src-b', media_path='B', media_title='B')])
+        self.assertTrue(mpv.playlist_done.wait(1))
+        self.assertEqual(mpv.mpv_playlist_titles, ['A'])
+        self.assertEqual(list(playlist), ['A'])
+        self.assertEqual(playlist['A']['media_source_id'], 'src-a')
+        self.assertEqual(mpv.load_calls, [])
+
+    def test_explicit_intro_offset_respects_resume_native_chapters_and_episode_identity(self):
+        mpv = _FakeMpv('first')
+        seeks = []
+        original = mpv.command
+
+        def command(name, *args):
+            if name == 'seek':
+                seeks.append(args)
+            if name == 'get_property' and args == ('duration',):
+                return 1800
+            if name == 'get_property' and args == ('time-pos',):
+                return 0.1
+            return original(name, *args)
+
+        mpv.command = command
+        data = dict(netloc='emby.example', user_id='u', SeriesId='show', SeasonId='s1')
+        with mock.patch.dict(players._intro_offsets, {}, clear=True):
+            players._ensure_mpv_chapter_listener(mpv)
+            players._register_mpv_chapter_data(mpv, data, 'first')
+            message = mpv.callbacks['client-message'][0]
+            for value in ('NaN', '-1', '1800', 'invalid'):
+                message({'args': ['intro-start-sec', value]})
+            self.assertFalse(players._intro_offsets)
+            message({'args': ['intro-start-sec', '75.5']})
+            for changes in ({'user_id': 'other'}, {'netloc': 'other'}, {'SeasonId': 's2'},
+                            {'SeriesId': 'other'}, {'start_sec': 123}, {'SeriesId': None}):
+                players._register_mpv_chapter_data(mpv, dict(data, **changes), 'next')
+                mpv.path = 'next'
+                mpv.callbacks['file-loaded'][0]({})
+            players._register_mpv_chapter_data(mpv, data, 'next')
+            mpv.native_chapters = [{'time': 0, 'title': 'Opening'}]
+            mpv.callbacks['file-loaded'][0]({})
+            self.assertFalse(seeks)
+            mpv.native_chapters = []
+            mpv.callbacks['file-loaded'][0]({})
+            self.assertEqual(seeks, [(75.5, 'absolute')])
+            message({'args': ['intro-start-sec', '0']})
+            self.assertFalse(players._intro_offsets)
+
+    def test_position_zero_during_prepend_is_not_reported_for_previous_episode(self):
+        mpv = _PlaylistFakeMpv('current')
+        rows = [
+            dict(media_title=title, item_id=title, basename='same.mkv', media_path=title,
+                 mount_disk_mode=True, chapters=[], sub_file=None)
+            for title in ('previous', 'current', 'next')
+        ]
+        ready = threading.Event()
+        sampled = threading.Event()
+        original = mpv.command
+
+        def command(command, *args):
+            if command == 'get_property':
+                if args == ('media-title',):
+                    return 'current'
+                if args == ('time-pos',):
+                    return 22
+                if args == ('playlist-current-pos',):
+                    sampled.set()
+                    return 0
+            return original(command, *args)
+
+        mpv.command = command
+        with mock.patch.object(players, '_wait_for_mpv_playback_start', side_effect=lambda _: ready.wait(3)), \
+                mock.patch.object(players.time, 'sleep', side_effect=OSError('stop sampling')):
+            players.playlist_add_mpv(mpv, rows[1], eps_data=rows)
+            try:
+                times, _ = players.stop_sec_mpv(mpv, stop_sec_only=False)
+                self.assertEqual(times, {'current': 22})
+                self.assertTrue(sampled.is_set())
+                self.assertEqual(mpv.mpv_stop_sec_by_pos, {})
+            finally:
+                ready.set()
+                self.assertTrue(mpv.playlist_done.wait(2))
+        self.assertEqual(mpv.mpv_playlist_titles, ['previous', 'current', 'next'])
+        with mock.patch.object(players.time, 'sleep', side_effect=OSError('stop sampling')):
+            players.stop_sec_mpv(mpv, stop_sec_only=False)
+        self.assertEqual(mpv.mpv_stop_sec_by_pos, {0: 22})
 
     def test_playlist_waits_for_playback_progress_before_adding(self):
         startup = 'http://127.0.0.1:58000/cd2/startup'
@@ -283,7 +451,7 @@ class MpvChapterPlaybackTests(unittest.TestCase):
             self.assertFalse(mpv.load_event.wait(0.2))
             self.assertFalse(mpv.playlist_done.is_set())
 
-    def test_playlist_registers_actual_gui_cache_path_for_old_and_new_loadfile(self):
+    def test_playlist_uses_gateway_even_with_old_cache_flags_for_old_and_new_loadfile(self):
         for supports_index in (False, True):
             with self.subTest(supports_index=supports_index):
                 startup = 'http://127.0.0.1:58000/cd2/startup'
@@ -308,20 +476,17 @@ class MpvChapterPlaybackTests(unittest.TestCase):
                         'source_path': next_gateway,
                     },
                 ]
-                with tempfile.TemporaryDirectory() as cache_dir, \
-                        mock.patch.object(players.configs.raw, 'getboolean', return_value=False), \
-                        mock.patch.object(players.configs, 'cache_path', cache_dir):
+                with mock.patch.object(players.configs.raw, 'getboolean', return_value=False):
                     players.playlist_add_mpv(mpv, data, eps_data=episodes, limit=2)
                     self.assertTrue(mpv.load_event.wait(1))
                     self.assertEqual(len(mpv.load_calls), 1)
-                    cache_path = os.path.join(cache_dir, 'ep-2.mkv')
-                    self.assertEqual(mpv.load_calls[0][0], cache_path)
+                    self.assertEqual(mpv.load_calls[0][0], next_gateway)
                     self.assertEqual(len(mpv.load_calls[0]), 4 if supports_index else 3)
                     self.assertEqual(mpv.load_calls[0][1], 'append')
                     self.assertNotIn('chapters-file', mpv.load_calls[0][-1])
                     self.assertTrue(mpv.playlist_done.wait(1))
 
-                mpv.path = cache_path
+                mpv.path = next_gateway
                 mpv.native_chapters = []
                 mpv.callbacks['file-loaded'][0]({})
                 self.assertEqual(mpv.set_chapters[-1], [

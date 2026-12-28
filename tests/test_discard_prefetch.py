@@ -2,9 +2,8 @@ import io
 import unittest
 from unittest import mock
 
-import utils.downloader as downloader
+import utils.prefetch as prefetch
 import utils.player_manager as player_manager
-from utils.players import prefetch_data
 
 
 class FakeResponse:
@@ -30,10 +29,6 @@ class FakeResponse:
         self.closed = True
 
 
-class StopLoop(Exception):
-    pass
-
-
 class DiscardPrefetchHttpTests(unittest.TestCase):
     url = 'https://media.example/video.mp4?token=secret'
 
@@ -43,11 +38,9 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
             status=206,
             headers={'Content-Range': 'bytes 0-49/1000'},
         )
-        with mock.patch.object(downloader, 'requests_urllib', return_value=response) as request, \
-                mock.patch.object(downloader, 'TaskFileManager', side_effect=AssertionError), \
-                mock.patch.object(downloader, 'create_sparse_file', side_effect=AssertionError), \
+        with mock.patch.object(prefetch, 'requests_urllib', return_value=response) as request, \
                 mock.patch('builtins.open', side_effect=AssertionError):
-            self.assertTrue(downloader.prefetch_http_range(self.url, 0, 0.05, size=1000))
+            self.assertTrue(prefetch.prefetch_http_range(self.url, 0, 0.05, size=1000))
 
         self.assertEqual(request.call_args.kwargs['headers'], {'Range': 'bytes=0-49'})
         self.assertEqual(response.read_sizes, [50])
@@ -55,8 +48,8 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
 
     def test_ignored_range_for_first_prefix_reads_only_requested_bytes(self):
         response = FakeResponse(body=b'x' * 1000, status=200, headers={'Content-Length': '1000'})
-        with mock.patch.object(downloader, 'requests_urllib', return_value=response):
-            self.assertTrue(downloader.prefetch_http_range(self.url, 0, 0.05, size=1000))
+        with mock.patch.object(prefetch, 'requests_urllib', return_value=response):
+            self.assertTrue(prefetch.prefetch_http_range(self.url, 0, 0.05, size=1000))
         self.assertEqual(response.read_sizes, [50])
         self.assertTrue(response.closed)
 
@@ -67,8 +60,8 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
             status=206,
             headers={'Content-Range': 'bytes 980-999/1000'},
         )
-        with mock.patch.object(downloader, 'requests_urllib', side_effect=[head, ranged]) as request:
-            self.assertTrue(downloader.prefetch_http_range(self.url, 0.98, 1))
+        with mock.patch.object(prefetch, 'requests_urllib', side_effect=[head, ranged]) as request:
+            self.assertTrue(prefetch.prefetch_http_range(self.url, 0.98, 1))
 
         self.assertEqual(request.call_count, 2)
         self.assertEqual(request.call_args_list[0].kwargs['method'], 'HEAD')
@@ -80,15 +73,15 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
         self.assertTrue(ranged.closed)
 
     def test_invalid_size_skips_network_without_creating_files(self):
-        with mock.patch.object(downloader, 'requests_urllib') as request:
-            self.assertFalse(downloader.prefetch_http_range(self.url, 0, 0.05, size=0))
-            self.assertFalse(downloader.prefetch_http_range(self.url, 0, 0.05, size='invalid'))
+        with mock.patch.object(prefetch, 'requests_urllib') as request:
+            self.assertFalse(prefetch.prefetch_http_range(self.url, 0, 0.05, size=0))
+            self.assertFalse(prefetch.prefetch_http_range(self.url, 0, 0.05, size='invalid'))
         request.assert_not_called()
 
     def test_head_without_length_closes_response_and_skips_range(self):
         head = FakeResponse(status=200)
-        with mock.patch.object(downloader, 'requests_urllib', return_value=head) as request:
-            self.assertFalse(downloader.prefetch_http_range(self.url, 0, 0.05))
+        with mock.patch.object(prefetch, 'requests_urllib', return_value=head) as request:
+            self.assertFalse(prefetch.prefetch_http_range(self.url, 0, 0.05))
         request.assert_called_once()
         self.assertTrue(head.closed)
 
@@ -98,8 +91,8 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
             status=206,
             headers={'Content-Range': 'bytes 1-50/1000'},
         )
-        with mock.patch.object(downloader, 'requests_urllib', return_value=mismatched):
-            self.assertFalse(downloader.prefetch_http_range(self.url, 0, 0.05, size=1000))
+        with mock.patch.object(prefetch, 'requests_urllib', return_value=mismatched):
+            self.assertFalse(prefetch.prefetch_http_range(self.url, 0, 0.05, size=1000))
         self.assertEqual(mismatched.read_sizes, [])
         self.assertTrue(mismatched.closed)
 
@@ -108,8 +101,8 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
             status=206,
             headers={'Content-Range': 'bytes 0-49/1000'},
         )
-        with mock.patch.object(downloader, 'requests_urllib', return_value=short):
-            self.assertFalse(downloader.prefetch_http_range(self.url, 0, 0.05, size=1000))
+        with mock.patch.object(prefetch, 'requests_urllib', return_value=short):
+            self.assertFalse(prefetch.prefetch_http_range(self.url, 0, 0.05, size=1000))
         self.assertEqual(short.read_sizes, [50, 1])
         self.assertTrue(short.closed)
 
@@ -120,18 +113,18 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
             headers={'Content-Range': 'bytes 0-49/1000'},
             read_error=OSError('network failed'),
         )
-        with mock.patch.object(downloader, 'requests_urllib', return_value=response):
-            self.assertFalse(downloader.prefetch_http_range(self.url, 0, 0.05, size=1000))
+        with mock.patch.object(prefetch, 'requests_urllib', return_value=response):
+            self.assertFalse(prefetch.prefetch_http_range(self.url, 0, 0.05, size=1000))
         self.assertTrue(response.closed)
 
     def test_ignored_range_for_nonzero_start_is_skipped_without_reading(self):
         response = FakeResponse(body=b'x' * 1000, status=200, headers={'Content-Length': '1000'})
-        with mock.patch.object(downloader, 'requests_urllib', return_value=response):
-            self.assertFalse(downloader.prefetch_http_range(self.url, 0.98, 1, size=1000))
+        with mock.patch.object(prefetch, 'requests_urllib', return_value=response):
+            self.assertFalse(prefetch.prefetch_http_range(self.url, 0.98, 1, size=1000))
         self.assertEqual(response.read_sizes, [])
         self.assertTrue(response.closed)
 
-    def test_player_manager_null_prefetch_uses_two_discard_range_threads(self):
+    def test_repeated_progress_only_prefetches_two_ranges_once_per_episode(self):
         started = []
         helper = mock.Mock(return_value=True)
 
@@ -165,29 +158,18 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
         }
         manager.player_kwargs = {}
 
-        old_state = (prefetch_data['on'], prefetch_data['stop_sec_dict'], prefetch_data['done_list'])
-        prefetch_data['on'] = False
-        prefetch_data['stop_sec_dict'] = {'current': 95}
-        prefetch_data['done_list'] = []
-
-        def stop_after_iteration(_seconds):
-            prefetch_data['on'] = False
-
-        try:
-            with mock.patch.object(player_manager, 'prefetch_http_range', helper), \
-                    mock.patch.object(player_manager.threading, 'Thread', ImmediateThread), \
-                    mock.patch.object(player_manager.time, 'sleep', side_effect=stop_after_iteration), \
-                    mock.patch.object(player_manager.configs.raw, 'getfloat', return_value=0), \
-                    mock.patch.object(player_manager.configs.raw, 'get',
-                                      side_effect=lambda section, key, fallback=None: {
-                                          'prefetch_type': 'null',
-                                          'prefetch_host': 'media.example',
-                                          'prefetch_path': '',
-                                      }.get(key, fallback)), \
-                    mock.patch.object(player_manager.configs, 'check_str_match', return_value=True):
-                manager.prefetch_next_ep_loop()
-        finally:
-            prefetch_data['on'], prefetch_data['stop_sec_dict'], prefetch_data['done_list'] = old_state
+        manager.playlist_time = {'current': 95}
+        manager.playing_feedback_stop_event = mock.Mock()
+        manager.playing_feedback_stop_event.is_set.side_effect = [False, False, True]
+        with mock.patch.object(player_manager, 'prefetch_http_range', helper), \
+                mock.patch.object(player_manager.threading, 'Thread', ImmediateThread), \
+                mock.patch.object(player_manager.configs.raw, 'getfloat', return_value=90), \
+                mock.patch.object(player_manager.configs.raw, 'get',
+                                  side_effect=lambda section, key, fallback=None: {
+                                      'prefetch_host': 'media.example', 'prefetch_path': '/media',
+                                  }.get(key, fallback)), \
+                mock.patch.object(player_manager.configs, 'check_str_match', return_value=True):
+            manager.prefetch_next_ep_loop()
 
         self.assertEqual(len(started), 2)
         self.assertEqual(helper.call_args_list, [
@@ -195,49 +177,17 @@ class DiscardPrefetchHttpTests(unittest.TestCase):
             mock.call(self.url, 0.98, 1, size=1000),
         ])
 
-    def test_resume_prefetch_uses_discard_ranges_without_downloader(self):
-        item = {
-            'Id': 'item',
-            'ServerId': 'server',
-            'SeriesName': 'Show',
-            'Path': '/media/Show/S01E01.mp4',
-            'MediaSources': [{
-                'Id': 'source',
-                'Name': 'S01E01.mp4',
-                'Path': '/media/Show/S01E01.mp4',
-            }],
-        }
-        playback_info = {
-            'PlaySessionId': 'session',
-            'MediaSources': [{
-                'Id': 'source',
-                'Name': 'S01E01.mp4',
-                'Path': '/media/Show/S01E01.mp4',
-            }],
-        }
-        emby = mock.Mock()
-        emby.host = 'https://emby.example'
-        emby.api_key = 'secret'
-        emby.get_resume_items.return_value = {'Items': [item]}
-        emby.get_playback_info.return_value = playback_info
-        helper = mock.Mock(return_value=True)
-
-        def stop_after_iteration(_seconds):
-            raise StopLoop
-
-        with mock.patch.object(downloader, 'prefetch_http_range', helper), \
-                mock.patch.object(downloader.configs.raw, 'getboolean', return_value=False), \
-                mock.patch.object(downloader.configs, 'check_str_match', return_value=False), \
-                mock.patch.object(downloader.configs, 'ini_str_split', return_value=[]), \
-                mock.patch.object(downloader.time, 'sleep', side_effect=stop_after_iteration):
-            with self.assertRaises(StopLoop):
-                downloader._prefetch_resume_tv(emby, ('/media',))
-
-        self.assertEqual(helper.call_args_list, [
-            mock.call(mock.ANY, 0, 0.05, size=None),
-            mock.call(mock.ANY, 0.98, 1, size=None),
-        ])
-        self.assertEqual(helper.call_args[0][0].split('/emby/videos/')[0], 'https://emby.example')
+    def test_prefetch_closed_playback_never_creates_an_http_request(self):
+        manager = player_manager.PrefetchManager(
+            data={'server': 'emby', 'scheme': 'https', 'netloc': 'example.test', 'api_key': 'test'})
+        manager.playing_feedback_stop_event.set()
+        manager.playlist_time = {'A': 99}
+        manager.playlist_data = {'A': {}, 'B': {}}
+        with mock.patch.object(player_manager.configs.raw, 'getfloat', return_value=0), \
+                mock.patch.object(player_manager.configs.raw, 'get', return_value='example.test'), \
+                mock.patch.object(player_manager, 'prefetch_http_range') as hint:
+            manager.prefetch_next_ep_loop()
+        hint.assert_not_called()
 
 
 if __name__ == '__main__':

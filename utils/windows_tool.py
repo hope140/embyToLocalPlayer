@@ -1,101 +1,10 @@
 # ref: https://sjohannes.wordpress.com/tag/win32/
 
 import ctypes
-import json
-import ntpath
-import re
-import subprocess
-import time
 
-from utils.configs import MyLogger
-
-logger = MyLogger()
 user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 EnumWindowsProc = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int))
-
-
-# These are the executable names that ETLP can start as independent players.
-# Matching the process image name (rather than the complete command line) is
-# important for Electron-based clients, whose command line may contain an
-# embedded ``mpv.exe`` path without being an mpv process themselves.
-WINDOWS_PLAYER_EXECUTABLE_NAMES = frozenset({
-    'mpv.exe',
-    'mpvnet.exe',
-    'mpc.exe',
-    'mpc-hc.exe',
-    'mpc-hc64.exe',
-    'mpc-be.exe',
-    'mpc-be64.exe',
-    'vlc.exe',
-    'potplayer.exe',
-    'potplayermini.exe',
-    'potplayermini64.exe',
-})
-
-
-def list_pid_and_cmd(name_re: str = '.', executable_names=None) -> list:
-    """Return matching ``(pid, command_line)`` pairs from Windows processes.
-
-    When *executable_names* is supplied, process selection uses the exact
-    process image name (``Name``/``ExecutablePath``) and only uses *name_re*
-    for explicitly requested command-line markers such as the legacy
-    ``embyToLocalPlayer.py`` process.  This prevents a player path embedded in
-    an unrelated process command line from selecting that process.
-
-    Omitting *executable_names* preserves the original command-line-only
-    filtering used by callers outside the startup cleanup path.
-    """
-    cmd = ('Get-WmiObject Win32_Process | '
-           'Select-Object ProcessId, Name, ExecutablePath, CommandLine | '
-           'ConvertTo-Json')
-    commandline_re = re.compile(name_re, re.IGNORECASE) if name_re else None
-    executable_names = ({str(name).casefold() for name in executable_names}
-                        if executable_names is not None else None)
-    try:
-        proc = subprocess.run(['chcp', '65001', '>', 'NUL', '&', 'powershell', cmd],
-                              capture_output=True, encoding='utf-8-sig', shell=True)
-    except FileNotFoundError:
-        raise FileNotFoundError('powershell not found in cmd, check sys and user environment path') from None
-    if proc.returncode != 0:
-        return []
-    stdout = proc.stdout
-    try:
-        stdout = json.loads(stdout)
-    except Exception:
-        logger.error(f'{stdout=}')
-        logger.error('powershell stdout error, kill python by yourself in task manager if you need to restart script')
-        return []
-    if isinstance(stdout, dict):
-        stdout = [stdout]
-    if not isinstance(stdout, list):
-        return []
-
-    result = []
-    for process in stdout:
-        if not isinstance(process, dict):
-            continue
-        pid = process.get('ProcessId')
-        try:
-            pid = int(pid)
-        except (TypeError, ValueError):
-            continue
-        if not pid:
-            continue
-
-        command_line = str(process.get('CommandLine') or '')
-        process_name = process.get('Name') or ''
-        executable_path = process.get('ExecutablePath') or ''
-        executable_name = ntpath.basename(str(executable_path)) or ntpath.basename(str(process_name))
-        if executable_names is None:
-            matches = bool(commandline_re and commandline_re.search(command_line))
-        else:
-            matches = executable_name.casefold() in executable_names
-            if commandline_re and commandline_re.search(command_line):
-                matches = True
-        if matches:
-            result.append((pid, command_line))
-    return result
 
 
 class RECT(ctypes.Structure):
@@ -131,7 +40,6 @@ def activate_window_by_win32(pid):
             # user32.GetWindowTextW(hwnd, buff, length + 1)
             # print(f'title: {buff.value}')
 
-            # 以上两个过滤，已经可以通过mpv mpc-be mpc-hc vlc potplayer播放器的测试了
             # 为兼容更多其他播放器 剩余窗口中保留最大那个窗口
             rect = RECT()
             user32.GetWindowRect(hwnd, ctypes.byref(rect))
@@ -180,100 +88,3 @@ def activate_window_by_win32(pid):
         # 分离两个线程
         user32.AttachThreadInput(curr_pid, remote_pid, False)
         return True
-
-def process_is_running_by_pid(pid):
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    SYNCHRONIZE = 0x00100000
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
-    if handle:
-        kernel32.CloseHandle(handle)
-        return True
-    else:
-        return False
-
-
-def process_is_running_by_pid_window_exist(pid, timeout=5):
-    if not process_is_running_by_pid(pid):
-        return False
-    is_running = False
-
-    def check_pid_exists(hwnd):
-        nonlocal is_running
-        target_pid = ctypes.c_ulong()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
-        if pid == target_pid.value:
-            is_running = True
-
-    def for_each_window(hwnd, _):
-        check_pid_exists(hwnd)
-        return True
-
-    start_time = time.time()
-    while time.time() - start_time < timeout:
-        proc = EnumWindowsProc(for_each_window)
-        user32.EnumWindows(proc, 0)
-        if is_running:
-            return is_running
-        time.sleep(0.2)
-    return is_running
-
-
-def find_pid_by_windows_title(title):
-    pid = None
-
-    def for_each_window(hwnd, _):
-        nonlocal pid
-        if user32.IsWindowVisible(hwnd):
-            length = user32.GetWindowTextLengthW(hwnd)
-            buff = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buff, length + 1)
-            if title in buff.value:
-                target_pid = ctypes.c_ulong()
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
-                pid = target_pid.value
-                logger.trace(f'{title=} {pid=}')
-        return True
-
-    proc = EnumWindowsProc(for_each_window)
-    user32.EnumWindows(proc, 0)
-    return pid
-
-
-def find_pid_by_process_name(name=None, name_re=None):
-    pid = None if not name_re else []
-
-    def for_each_window(hwnd, _):
-        nonlocal pid
-        process_name = get_window_thread_process_name(hwnd)
-        if (not name_re and name in process_name) or (not name and re.search(name_re, process_name, re.I)):
-            target_pid = ctypes.c_ulong()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(target_pid))
-            pid_value = target_pid.value
-            if name:
-                pid = pid_value
-            else:
-                pid.append(pid_value)
-            # print(process_name, pid_value)
-        return True
-
-    proc = EnumWindowsProc(for_each_window)
-    user32.EnumWindows(proc, 0)
-    return pid
-
-
-def get_window_thread_process_name(hwnd):
-    pid = ctypes.c_ulong()
-    user32.GetWindowThreadProcessId(hwnd, ctypes.pointer(pid))
-    handle = kernel32.OpenProcess(0x1000, 0, pid)
-    try:
-        buffer_len = ctypes.c_ulong(1024)
-        buffer = ctypes.create_unicode_buffer(buffer_len.value)
-        kernel32.QueryFullProcessImageNameW(handle, 0, ctypes.pointer(buffer), ctypes.pointer(buffer_len))
-        buffer = buffer[:]
-        buffer = buffer[:buffer.index('\0')]
-    except Exception as e:
-        logger.error(f'get_window_thread_process_name: error {str(e)[:50]}')
-    finally:
-        if handle:
-            kernel32.CloseHandle(handle)
-    return str(buffer)

@@ -3,21 +3,20 @@
 // @name:zh-CN   embyToLocalPlayer
 // @name:en      embyToLocalPlayer
 // @namespace    https://github.com/hope140/embyToLocalPlayer
-// @version      2026.12.12.1
+// @version      2026.12.28
 // @updateURL    https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js
 // @downloadURL  https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js
 // @homepageURL  https://github.com/hope140/embyToLocalPlayer/tree/beta
 // @supportURL   https://github.com/hope140/embyToLocalPlayer/tree/beta#faq
-// @description  Emby/Jellyfin 调用外部本地播放器，并回传播放记录。适配 Plex。
-// @description:zh-CN Emby/Jellyfin 调用外部本地播放器，并回传播放记录。适配 Plex。
-// @description:en  Play in an external player. Update watch history to Emby/Jellyfin server. Support Plex.
+// @description  从 Emby 网页调用 mpv 或 mpv.net，支持连播、进度回传和远程控制。
+// @description:zh-CN 从 Emby 网页调用 mpv 或 mpv.net，支持连播、进度回传和远程控制。
+// @description:en  Play Emby videos in mpv or mpv.net with playlists, progress reporting and remote control.
 // @author       hope140
 // @match        *://*/web/index.html*
 // @match        *://*/*/web/index.html*
 // @match        *://*/web/
 // @match        *://*/*/web/
 // @match        https://app.emby.media/*
-// @match        https://app.plex.tv/*
 // @icon         https://www.google.com/s2/favicons?sz=64&domain=emby.media
 // @grant        unsafeWindow
 // @grant        GM_info
@@ -35,7 +34,6 @@
 
 (function () {
     'use strict';
-    let fistTime = true;
     let config = {
         logLevel: 2,
         disableOpenFolder: undefined, // undefined 改为 true 则禁用打开文件夹的按钮。
@@ -498,25 +496,6 @@
             }
         }
 
-        let jellyfinSpinner = document.querySelector('div.docspinner');
-        if (jellyfinSpinner) {
-            jellyfinSpinner.remove();
-            state = true;
-        };
-
-        let plexErrorSelector = '[class*="Modal-small"] [class*="ModalContent-modalContent"] [class*="PlayerErrorModal-modalHeader"]';
-        if (document.querySelector(plexErrorSelector)) {
-            let escEvent = new KeyboardEvent('keydown', {
-                key: 'Escape',
-                keyCode: 27,
-                code: 'Escape',
-                which: 27,
-                bubbles: true,
-            });
-            document.dispatchEvent(escEvent);
-            state = true;
-        }
-
         return state;
     }
 
@@ -545,7 +524,11 @@
                 logger.error('请求错误:', error);
             },
             onload: function (response) {
-                if (response.status !== 409) {
+                if (response.status === 413) {
+                    alert('播放信息超过本地服务限制，请从单集详情页起播。');
+                    return;
+                }
+                if (response.status !== 409 && response.status !== 422) {
                     return;
                 }
                 let result;
@@ -554,7 +537,9 @@
                 } catch (_) {
                     return;
                 }
-                if (result && result.error === 'playback_busy') {
+                if (response.status === 422 && result?.error === 'mpv_not_configured') {
+                    alert('未找到可用的 mpv 或 mpv.net，请检查 ETLP 配置中的 [exe] 路径和 [emby] player。');
+                } else if (response.status === 409 && result?.error === 'playback_busy') {
                     alert('已有播放正在进行中，请先关闭当前播放器后再播放');
                 }
             }
@@ -687,7 +672,6 @@
     }
 
     function makeItemIdCorrect(itemId) {
-        if (serverName !== 'emby') { return itemId; }
         if (!resumeRawInfoCache || !episodesInfoCache) { return itemId; }
         let resumeIds = resumeRawInfoCache.map(item => item.Id);
         if (resumeIds.includes(itemId)) { return itemId; }
@@ -712,18 +696,28 @@
     }
 
     async function embyToLocalPlayer(playbackUrl, request, playbackData, extraData) {
-        let data = {
-            ApiClient: ApiClient,
-            playbackData: playbackData,
-            playbackUrl: playbackUrl,
-            request: request,
+        const { _serverAddress, _serverVersion, _appName, _appVersion, _deviceName } = ApiClient;
+        const data = {
+            ApiClient: { _serverAddress, _serverVersion, _appName, _appVersion, _deviceName },
+            playbackData, playbackUrl,
+            request: { headers: request?.headers || {} },
             mountDiskEnable: localStorage.getItem(etlpStorageKeys.mountDiskEnable),
-            extraData: extraData,
-            fistTime: fistTime,
+            extraData: { ...extraData },
         };
+        // Keep the original page caches intact. The local service re-queries
+        // queue items by ID and uses the browser rows for first-source identity.
+        if (new TextEncoder().encode(JSON.stringify(data)).byteLength > 1024 * 1024) {
+            data.extraData.playlistInfo = (extraData.playlistInfo || [])
+                .map(entry => ({ Id: entry?.Id ?? entry?.ItemId })).filter(entry => entry.Id != null);
+            const sources = [...(playbackData.MediaSources || []), ...(playbackData.AlternateMediaSources || [])];
+            const items = new Set([extraData.mainEpInfo?.Id, ...sources.map(s => s.ItemId)].filter(Boolean).map(String));
+            const sourceIds = new Set(sources.map(s => s.Id).filter(Boolean).map(String));
+            data.extraData.episodesInfo = (extraData.episodesInfo || []).filter(row =>
+                items.has(String(row?.Id)) || [...(row?.MediaSources || []), ...(row?.AlternateMediaSources || [])]
+                    .some(s => sourceIds.has(String(s.Id))));
+        }
         sendDataToLocalServer(data, 'embyToLocalPlayer');
         removeErrorWindowsMultiTimes();
-        fistTime = false;
     }
 
     async function apiClientGetWithCache(itemId, cacheList, funName, forceRefresh = false) {
@@ -740,22 +734,23 @@
         }
         logger.info(`${forceRefresh ? 'REFRESH' : 'MISS'} ${funName} itemId=${itemId}`)
         let resInfo;
+        const fields = 'MediaSources,Path,AlternateMediaSources,Chapters';
         switch (funName) {
             case 'getPlaybackInfo': {
-                const userId = serverName === 'emby' ? (ApiClient.getCurrentUserId?.() || ApiClient._serverInfo?.UserId) : null;
+                const userId = ApiClient.getCurrentUserId?.() || ApiClient._serverInfo?.UserId;
                 resInfo = userId
                     ? await ApiClient.getPlaybackInfo(itemId, { UserId: userId, IsPlayback: false })
                     : await ApiClient.getPlaybackInfo(itemId);
                 break;
             }
             case 'getItem':
-                resInfo = await ApiClient.getItem(ApiClient._serverInfo.UserId, itemId);
+                resInfo = await ApiClient.getItem(ApiClient._serverInfo.UserId, itemId, { Fields: fields });
                 break;
             case 'getEpisodes':
                 {
                     let seasonId = itemId;
                     let options = {
-                        'Fields': 'MediaSources,Path,ProviderIds',
+                        'Fields': fields,
                         'SeasonId': seasonId,
                     }
                     resInfo = await ApiClient.getEpisodes(seasonId, options);
@@ -823,7 +818,6 @@
         }
         playlistInfoCache = null;
         // resumeInfoCache = null;
-        logger.info(extraData);
         if (mainEpInfo?.Type == 'Trailer') {
             alert('etlp: Does not support Trailers plugin. Please disable it.');
             return false;
@@ -878,6 +872,7 @@
     }
 
     document.addEventListener('click', e => {
+        if (serverName !== 'emby') { return; }
         if (localStorage.getItem(etlpStorageKeys.webPlayerEnable) == 'true') { return; }
         // if (window.location.hash != '#!/home') { return; }
         const cardPlayBtn = e.target.closest('button.cardOverlayFab-primary[data-action="play"]');
@@ -970,13 +965,15 @@
         let isStrInput = typeof input === 'string';
         let urlStr = isStrInput ? input : input.url;
 
-        if (serverName === null) {
-            serverName = typeof ApiClient === 'undefined' ? null : ApiClient._appName.split(' ')[0].toLowerCase();
-        } else {
-            if (typeof ApiClient != 'undefined' && ApiClient._deviceName != 'embyToLocalPlayer' && localStorage.getItem(etlpStorageKeys.webPlayerEnable) != 'true') {
-                ApiClient._deviceName = 'embyToLocalPlayer'
-                cacheResumeItemInfo();
-            }
+        if (serverName === null && typeof ApiClient !== 'undefined') {
+            serverName = ApiClient?._appName?.split(' ')[0]?.toLowerCase() || null;
+        }
+        if (serverName !== 'emby' || typeof ApiClient === 'undefined') {
+            return originFetch(input, options);
+        }
+        if (ApiClient._deviceName !== 'embyToLocalPlayer' && localStorage.getItem(etlpStorageKeys.webPlayerEnable) !== 'true') {
+            ApiClient._deviceName = 'embyToLocalPlayer';
+            cacheResumeItemInfo();
         }
         if (metadataMayChange && urlStr.includes('Items')) {
             if (urlStr.includes('reqformat') && !urlStr.includes('fields')) {
@@ -1107,7 +1104,7 @@
             // The browser includes StartTimeTicks for its metadata requests; ETLP's probe does not.
             const nativeEmbyPlaybackInfo = /[?&]IsPlayback=true(?:&|$)/.test(urlStr)
                 || (/[?&]IsPlayback=false(?:&|$)/.test(urlStr) && /[?&]StartTimeTicks=/.test(urlStr));
-            if (urlStr.indexOf('/PlaybackInfo?UserId') != -1 && (serverName !== 'emby' || nativeEmbyPlaybackInfo)) {
+            if (urlStr.indexOf('/PlaybackInfo?UserId') != -1 && nativeEmbyPlaybackInfo) {
                 if (urlStr.indexOf('IsPlayback=true') != -1 && localStorage.getItem(etlpStorageKeys.webPlayerEnable) != 'true') {
                     let dealRes = await dealWithPlaybackInfo(input, urlStr, options);
                     if (dealRes && dealRes != 'disableForLiveTv') { return; }
@@ -1140,86 +1137,8 @@
         return originFetch(input, options);
     }
 
-    function initXMLHttpRequest() {
-
-        const originOpen = XMLHttpRequest.prototype.open;
-        const originSend = XMLHttpRequest.prototype.send;
-        const originSetHeader = XMLHttpRequest.prototype.setRequestHeader;
-
-        XMLHttpRequest.prototype.setRequestHeader = function (header, value) {
-            this._headers[header] = value;
-            return originSetHeader.apply(this, arguments);
-        }
-
-        XMLHttpRequest.prototype.open = function (method, url) {
-            this._method = method;
-            this._url = url;
-            this._headers = {};
-
-            if (serverName === null && this._url.indexOf('X-Plex-Product') != -1) { serverName = 'plex' };
-            let catchPlex = (serverName == 'plex' && this._url.indexOf('playQueues?type=video') != -1)
-            if (catchPlex && localStorage.getItem(etlpStorageKeys.webPlayerEnable) != 'true') { // Plex
-                fetch(this._url, {
-                    method: this._method,
-                    headers: {
-                        'Accept': 'application/json',
-                    }
-                })
-                    .then(response => response.json())
-                    .then((res) => {
-                        let extraData = {
-                            gmInfo: GM_info,
-                            userAgent: navigator.userAgent,
-                        };
-                        let data = {
-                            playbackData: res,
-                            playbackUrl: this._url,
-                            mountDiskEnable: localStorage.getItem(etlpStorageKeys.mountDiskEnable),
-                            extraData: extraData,
-                        };
-                        sendDataToLocalServer(data, 'plexToLocalPlayer');
-                        removeErrorWindowsMultiTimes();
-                    });
-                return;
-            }
-            return originOpen.apply(this, arguments);
-        }
-
-        XMLHttpRequest.prototype.send = function (body) {
-
-            let catchJellyfin = (this._method === 'POST' && this._url.endsWith('PlaybackInfo'))
-            if (catchJellyfin && localStorage.getItem(etlpStorageKeys.webPlayerEnable) != 'true') { // Jellyfin 10.10
-                let pbUrl = this._url;
-                body = JSON.parse(body);
-                let _body = {};
-                ['MediaSourceId', 'StartTimeTicks', 'UserId', 'SubtitleStreamIndex', 'AudioStreamIndex',].forEach(key => {
-                    if (body[key] != undefined) {
-                        _body[key] = body[key];
-                    }
-                });
-                let query = new URLSearchParams(_body).toString();
-                pbUrl = `${pbUrl}?${query}`
-                let options = {
-                    headers: this._headers,
-                };
-                dealWithPlaybackInfo(pbUrl, pbUrl, options);
-                return;
-            }
-            originSend.apply(this, arguments);
-        }
-    }
-
-    initXMLHttpRequest();
-
     setModeSwitchMenu(etlpStorageKeys.webPlayerEnable, '脚本在当前服务器 已', '', '可用', '禁用', '可用');
     setModeSwitchMenu(etlpStorageKeys.mountDiskEnable, '读取硬盘模式已经 ');
-
-    function showGuiMenu() {
-        sendDataToLocalServer({ 'showTaskManager': true }, 'embyToLocalPlayer');
-    }
-    if ('etlpTaskManager' in localStorage) {
-        setCallbackMenu('查看缓存任务', showGuiMenu);
-    }
 
     overwriteConfByStore();
 
@@ -1228,10 +1147,4 @@
         setCallbackMenu('继续播放: 重置隐藏设置', resetHiddenSeries);
     }
 
-    // let debounceTimer; # 有的 css 选择器比较宽泛，播放后再检测比较稳妥。
-    // const observer = new MutationObserver(() => {
-    //     clearTimeout(debounceTimer);
-    //     debounceTimer = setTimeout(removeErrorWindows, 100);
-    // });
-    // observer.observe(document.body, { childList: true, subtree: true });
 })();

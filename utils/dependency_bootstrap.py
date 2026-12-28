@@ -15,14 +15,9 @@ import zipfile
 # different wheel set (or a reordered set) cannot accidentally reuse a cache
 # created for another release.
 _WHEELS = {
-    "certifi-2025.7.14-py3-none-any.whl": "6b31f564a415d79ee77df69d757bb49a5bb53bd9f756cbbe24394ffd6fc1f4b2",
-    "charset_normalizer-3.4.2-cp39-cp39-win32.whl": "43e0933a0eff183ee85833f341ec567c0980dae57c464d8a508e1b2ceb336471",
     "grpcio-1.80.0-cp39-cp39-win32.whl": "627fb7312171cdc52828bd6fac8d7028ff2a64b89f1957b6f3416caa2218d141",
-    "idna-3.15-py3-none-any.whl": "048adeaf8c2d788c40fee287673ccaa74c24ffd8dcf09ffa555a2fbb59f10ac8",
     "protobuf-6.33.6-cp39-cp39-win32.whl": "bd56799fb262994b2c2faa1799693c95cc2e22c62f56fb43af311cae45d26f0e",
-    "requests-2.32.5-py3-none-any.whl": "2462f94637a34fd532264295e186976db0f5d453d1cdd31473c85a6a161affb6",
     "typing_extensions-4.15.0-py3-none-any.whl": "f0fa19c6845758ab08074a0cfa8b7aecb71c999ca73d62883bc25cc018c4e548",
-    "urllib3-2.6.3-py3-none-any.whl": "bf272323e553dfb2e87d9bfd225ca7b0f467b919d7bbd355436d3fd37cb0acd4",
 }
 _MARKER = ".etlp-runtime-deps"
 _MARKER_FORMAT_VERSION = 2

@@ -313,8 +313,8 @@ try {
         '## 已知限制',
         '',
         '- 自带运行时面向 Windows 32 位 Python 3.9；本 ZIP 不作为 macOS/Linux 安装包。',
-        '- 更新功能需要访问 GitHub Release；播放功能仍依赖 Emby/Jellyfin、播放器和本机路径映射配置。',
-        '- beta 版本优先用于测试，可能包含尚未在所有播放器和服务器组合中验证的改动。'
+        '- 更新优先查询 GitCode，失败时回退到 GitHub。请准备 Emby 与可用的 mpv 或 mpv.net，读盘模式还需检查路径映射。',
+        '- 使用与程序同频道的浏览器脚本。播放器配置不可用时，请检查 `[exe]` 和 `[emby] player`。'
     )
     [System.IO.File]::WriteAllText($notesPath, ($notes -join [Environment]::NewLine) + [Environment]::NewLine, $utf8NoBom)
 

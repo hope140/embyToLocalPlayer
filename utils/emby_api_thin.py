@@ -13,13 +13,14 @@ class EmbyApiThin:
             self.api_key = data['api_key']
             self.user_id = data.get('user_id', '')
         self.headers = {
+            'User-Agent': 'embyToLocalPlayer/1.1',
             'Referer': f'{self.host}/web/index.html',
             'X-Emby-Authorization': f'MediaBrowser Client="embyToLocalPlayer",Token="{self.api_key}"',
             'Authorization': f'MediaBrowser Client="embyToLocalPlayer",Token="{self.api_key}"',
         }
 
     def get(self, path, params=None, get_json=True, timeout=5):
-        params = params or {'X-Emby-Token': self.api_key}
+        params = dict(params or {})
         params.update(
             {
                 'X-Emby-Token': self.api_key,
@@ -27,19 +28,10 @@ class EmbyApiThin:
             }
         )
         url = rf'{self.host}/emby/{path}'
-        res = self.req(url, params=params, get_json=get_json, headers=self.headers, timeout=timeout)
-        return res
+        return self.req(url, params=params, get_json=get_json, headers=self.headers, timeout=timeout)
 
     def get_playback_info(self, item_id, timeout=15):
-        # emby strm 在回传时可以扫出媒体信息，应该是这个请求产生的结果的。
-        res = self.get(f'Items/{item_id}/PlaybackInfo', timeout=timeout)
-        return res
-
-    def get_resume_items(self):
-        params = {
-            'Fields': 'MediaStreams,PremiereDate,Path',
-            'MediaTypes': 'Video',
-            'Limit': '12',
-        }
-        res = self.get(f'Users/{self.user_id}/Items/Resume', params=params)
-        return res
+        params = {'IsPlayback': 'false'}
+        if self.user_id:
+            params['UserId'] = self.user_id
+        return self.get(f'Items/{item_id}/PlaybackInfo', params=params, timeout=timeout)

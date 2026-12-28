@@ -20,9 +20,8 @@ def _run_service():
         # should keep non-CD2 playback available if extraction is not possible.
         pass
 
-    from utils.downloader import prefetch_resume_tv
     from utils.http_server import run_server
-    from utils.tools import configs, MyLogger, clean_tmp_dir
+    from utils.tools import configs, MyLogger
     from utils.net_tools import check_redirect_cache_expired_loop
 
     os.chdir(configs.cwd)
@@ -32,9 +31,7 @@ def _run_service():
     # The OS-backed instance lock makes broad startup process cleanup both
     # unnecessary and unsafe: an occupied HTTP port must never trigger a
     # kill attempt against an unrelated player process.
-    clean_tmp_dir()
     configs.necessary_setting_when_server_start()
-    threading.Thread(target=prefetch_resume_tv, daemon=True).start()
     threading.Thread(target=check_redirect_cache_expired_loop, daemon=True).start()
     run_server()  # 主要逻辑入口：utils.http_server.py
 

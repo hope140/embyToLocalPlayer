@@ -1,11 +1,9 @@
 import copy
-import inspect
 import unittest
 from configparser import ConfigParser
 from unittest import mock
 
 import utils.data_parser as data_parser
-from utils.emby_api import EmbyApi
 from utils.emby_api_thin import EmbyApiThin
 
 
@@ -324,6 +322,44 @@ class EmbyMultiVersionTests(unittest.TestCase):
         self.assertEqual([row['item_id'] for row in rows], ['item-a', 'item-b'])
         self.assertEqual([row['media_source_id'] for row in rows],
                          ['source-a', 'source-b'])
+
+    def test_explicit_playlist_window_includes_current_and_next(self):
+        for number in (1, 199, 200, 201, 248, 250):
+            with self.subTest(number=number):
+                entries = [{'Id': str(n)} for n in range(1, 251)]
+                data = self._list_data(source_id=f's{number}', item_id=str(number),
+                                       path=f'/media/{number}.mkv', playlist_info=entries)
+                data['start_sec'] = 77
+                requested = []
+
+                def get_items(url, *, params, **kwargs):
+                    ids = params['Ids'].split(',')
+                    requested.extend(ids)
+                    result = []
+                    for item_id in reversed(ids):
+                        path = f'/media/{item_id}.mkv'
+                        src = self._source('s' + item_id, path, item_id=item_id)
+                        result.append(self._episode(item_id, path, src, index=int(item_id)))
+                    return {'Items': result}
+
+                with mock.patch.object(data_parser, 'requests_urllib', side_effect=get_items), \
+                        mock.patch.object(data_parser.configs, 'check_str_match', return_value=False), \
+                        mock.patch.object(data_parser.configs, 'media_title_translate', return_value={}):
+                    rows = data_parser.list_episodes(data)
+                self.assertLessEqual(len(requested), 200)
+                self.assertEqual([row['item_id'] for row in rows], requested)
+                self.assertIn(str(number), requested)
+                if number < 250:
+                    self.assertEqual(requested[requested.index(str(number)) + 1], str(number + 1))
+                self.assertEqual(len(entries), 250)
+                self.assertEqual([row['start_sec'] for row in rows if row.get('start_sec')], [77])
+
+    def test_unrelated_explicit_queue_does_not_replace_current_playback(self):
+        entries = [{'Id': str(i)} for i in range(250)] + [None, {}]
+        data = self._list_data(playlist_info=entries)
+        with mock.patch.object(data_parser, 'requests_urllib') as request:
+            self.assertEqual(data_parser.list_episodes(data), [data])
+        request.assert_not_called()
 
     def test_version_filter_uses_media_source_and_keeps_non_contiguous_next_episode(self):
         a1 = self._episode(
@@ -761,59 +797,28 @@ class EmbyMultiVersionTests(unittest.TestCase):
         self.assertEqual(listed[0]['media_source_id'], 'source-b')
         self.assertEqual(listed[0]['chapters'], [])
 
-    def test_jellyfin_list_does_not_expand_media_sources(self):
-        source_a = self._source(
-            'source-a', '/media/A.mkv', item_id='item-a', name='A',
-            source_type='Default')
-        source_b = self._source(
-            'source-b', '/media/B.mkv', item_id='item-b', name='B')
-        backend = self._episode('item-a', '/media/A.mkv', source_a)
-        backend['MediaSources'] = [source_a, source_b]
-        data = self._list_data(server='jellyfin')
-        with mock.patch.object(data_parser, 'requests_urllib',
-                               return_value={'Items': [backend]}), \
-                mock.patch.object(data_parser, 'match_version_range', return_value=True), \
-                mock.patch.object(data_parser, 'debug_beep_win32'), \
-                mock.patch.object(data_parser.configs.raw, 'get', return_value=''), \
-                mock.patch.object(data_parser.configs.raw, 'getboolean', return_value=False), \
-                mock.patch.object(data_parser.configs, 'check_str_match', return_value=False), \
-                mock.patch.object(data_parser.configs, 'media_title_translate', return_value={}):
-            rows = data_parser.list_episodes(data)
+    def test_non_emby_queue_is_rejected_before_request(self):
+        with mock.patch.object(data_parser, 'requests_urllib') as request:
+            with self.assertRaisesRegex(ValueError, 'Emby'):
+                data_parser.list_episodes(self._list_data(server='jellyfin'))
+        request.assert_not_called()
 
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]['media_source_id'], 'source-a')
-
-    def test_emby_api_appends_alternate_media_sources_without_new_argument(self):
-        signature = inspect.signature(EmbyApi.get_episodes)
-        self.assertNotIn('flat_multi_ver', signature.parameters)
-        api = EmbyApi('http://emby.example', 'token', 'user')
-        with mock.patch.object(api, 'get', return_value={'Items': []}) as request:
-            api.get_episodes('series', season_id='season', get_sources=True)
+    def test_season_query_requests_all_fields_needed_by_mpv(self):
+        with mock.patch.object(data_parser, 'requests_urllib', return_value={'Items': []}) as request:
+            data_parser.list_episodes(self._list_data())
         fields = request.call_args.kwargs['params']['Fields']
-        self.assertIn('MediaSources', fields)
-        self.assertIn('AlternateMediaSources', fields)
+        self.assertEqual(set(fields.split(',')), {'MediaSources', 'Path', 'AlternateMediaSources', 'Chapters'})
 
-    def test_emby_api_uses_etlp_identity_headers_for_requests(self):
-        api = EmbyApi('http://emby.example', 'token', 'user')
-        response = mock.Mock()
-        response.json.return_value = {'Items': []}
-        with mock.patch.object(api.req, 'get', return_value=response) as request:
-            self.assertEqual(api.get('Items/item'), {'Items': []})
-
-        request.assert_called_once_with(
-            'http://emby.example/emby/Items/item',
-            params={'X-Emby-Token': 'token'},
-        )
-        self.assertEqual(api.req.headers['User-Agent'], 'embyToLocalPlayer/1.1')
-        self.assertEqual(
-            api.req.headers['X-Emby-Authorization'],
-            'MediaBrowser Client="embyToLocalPlayer",Token="token"',
-        )
-        self.assertEqual(
-            api.req.headers['Authorization'],
-            'MediaBrowser Client="embyToLocalPlayer",Token="token"',
-        )
-        self.assertEqual(api.req.headers['Referer'], 'http://emby.example/web/index.html')
+    def test_playback_info_uses_emby_identity_and_no_playback_side_effects(self):
+        api = EmbyApiThin(self._list_data())
+        with mock.patch.object(api, 'req', return_value={'MediaSources': []}) as request:
+            self.assertEqual(api.get_playback_info('item', timeout=30), {'MediaSources': []})
+        call = request.call_args
+        self.assertEqual(call.args[0], 'http://emby.example/emby/Items/item/PlaybackInfo')
+        self.assertEqual(call.kwargs['timeout'], 30)
+        self.assertEqual(call.kwargs['params']['UserId'], 'user')
+        self.assertEqual(call.kwargs['params']['IsPlayback'], 'false')
+        self.assertEqual(call.kwargs['headers']['User-Agent'], 'embyToLocalPlayer/1.1')
 
     def test_emby_api_thin_uses_matching_client_identity_in_query_and_headers(self):
         api = EmbyApiThin(host='http://emby.example', api_key='token', user_id='user')

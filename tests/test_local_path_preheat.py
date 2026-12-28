@@ -12,8 +12,7 @@ class LocalPathPreheatTests(unittest.TestCase):
         config = ConfigParser()
         config.read_dict({
             'emby': {'player': 'mpv'},
-            'exe': {'mpv': 'player.exe'},
-            'dandan': {'enable': 'no'},
+            'exe': {'mpv': 'mpv.exe'},
             'dev': {
                 'player_by_path': '',
                 'strm_local_path_retry_seconds': '0',
@@ -21,6 +20,43 @@ class LocalPathPreheatTests(unittest.TestCase):
             },
         })
         return config
+
+    def test_player_resolution_accepts_mpv_network_and_embedded_aliases(self):
+        for exe in ['mpv', '/usr/bin/mpv', 'io.mpv.Mpv', 'mpv_embed/mpv.exe', 'MpvNet.EXE']:
+            with self.subTest(exe=exe):
+                config = self.make_config()
+                config['exe']['player_alias'] = exe
+                config['emby']['player'] = 'player_alias'
+                with mock.patch.object(tools.configs, 'raw', config):
+                    self.assertEqual(tools.resolve_mpv_executable('movie.mkv'), exe)
+                    self.assertEqual(tools.is_mpvnet(exe), exe == 'MpvNet.EXE')
+
+    def test_bundled_mpv_wins_on_first_use_without_updating_old_config(self):
+        config = self.make_config()
+        config['emby']['player'] = 'old'
+        with mock.patch.object(tools.configs, 'raw', config), \
+                mock.patch.object(tools.os.path, 'isfile', return_value=True), \
+                mock.patch.object(tools.shutil, 'which', return_value='available'):
+            exe = tools.resolve_mpv_executable('movie', check_exists=True)
+        self.assertEqual(exe, tools.os.path.join(tools.configs.cwd, 'mpv_embed', 'mpv.exe'))
+        self.assertEqual(config.get('emby', 'player'), 'old')
+        self.assertNotIn('mpv_embed', config['exe'])
+
+    def test_legacy_config_and_path_override_fall_back_without_rewriting_ini(self):
+        config = self.make_config(player_by_path='other: anime')
+        config['emby']['player'] = 'old'
+        config['exe'].update(old='legacy.exe', other='mpv/not-mpv.exe', mpve='mpvnet.exe')
+        with mock.patch.object(tools.configs, 'raw', config), \
+                mock.patch.object(tools.shutil, 'which', side_effect=lambda exe: exe == 'mpvnet.exe'):
+            self.assertEqual(tools.resolve_mpv_executable('anime.mkv', check_exists=True), 'mpvnet.exe')
+            self.assertEqual(config.get('emby', 'player'), 'old')
+
+    def test_non_mpv_binary_in_mpv_folder_cannot_be_launched(self):
+        config = self.make_config()
+        config['exe']['mpv'] = 'mpv/legacy.exe'
+        with mock.patch.object(tools.configs, 'raw', config):
+            with self.assertRaises(tools.PlayerConfigError):
+                tools.get_player_cmd('http://example.test/movie', 'movie')
 
     def test_preheat_success_reads_configured_prefix(self):
         media_file = mock.mock_open(read_data=b'video data')
@@ -84,7 +120,7 @@ class LocalPathPreheatTests(unittest.TestCase):
                 data={'use_strm_local_path': True},
             )
 
-        self.assertEqual(['player.exe', 'Z:/mounted/movie.mkv'], result)
+        self.assertEqual(['mpv.exe', 'Z:/mounted/movie.mkv'], result)
         preheat.assert_called_once_with('Z:/mounted/movie.mkv', 2048, 1.5)
 
     def test_get_player_cmd_skips_preheat_when_disabled(self):
@@ -97,7 +133,7 @@ class LocalPathPreheatTests(unittest.TestCase):
                 data={'use_strm_local_path': True},
             )
 
-        self.assertEqual(['player.exe', 'Z:/mounted/movie.mkv'], result)
+        self.assertEqual(['mpv.exe', 'Z:/mounted/movie.mkv'], result)
         preheat.assert_not_called()
 
     def test_get_player_cmd_does_not_preheat_http_direct_link(self):
@@ -109,7 +145,7 @@ class LocalPathPreheatTests(unittest.TestCase):
                 data={'use_strm_local_path': True},
             )
 
-        self.assertEqual(['player.exe', 'https://example.test/movie.mkv'], result)
+        self.assertEqual(['mpv.exe', 'https://example.test/movie.mkv'], result)
         preheat.assert_not_called()
 
     def test_get_player_cmd_keeps_file_not_found_semantics(self):

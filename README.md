@@ -1,6 +1,6 @@
 # etlp - embyToLocalPlayer
 
-> **当前定位**：这是 [hope140/embyToLocalPlayer](https://github.com/hope140/embyToLocalPlayer) 的独立维护版本，面向本地播放器、路径转换、STRM 和播放进度回传。它基于并跟踪上游 [kjtsune/embyToLocalPlayer](https://github.com/kjtsune/embyToLocalPlayer)，但不是上游默认能力的完整镜像；本文只描述仓库当前代码和配置实际提供的能力。
+> **当前定位**：这是 [hope140/embyToLocalPlayer](https://github.com/hope140/embyToLocalPlayer) 的独立维护版本，面向 Emby 网页与 mpv 系列播放器，支持路径转换、STRM 和播放进度回传。它基于并跟踪上游 [kjtsune/embyToLocalPlayer](https://github.com/kjtsune/embyToLocalPlayer)，但不是上游默认能力的完整镜像；本文只描述仓库当前代码和配置实际提供的能力。
 
 ## 分支与发布频道
 
@@ -76,25 +76,26 @@ GitCode Release。GitCode 认证使用已登录的 `gitcode` CLI，或由 `GC_TO
 | 范围 | 当前代码 | 说明 |
 | --- | --- | --- |
 | CloudDrive2 STRM | 支持可选的本地 CloudDrive2 gRPC 解析，并通过 ETLP 本地短期 gateway URL 播放 | 需要本机可访问的 CloudDrive2 API、有效 token 和明确的 `path_map`；这是本分支的实验扩展，不应当当作上游默认能力。 |
-| Emby 控制台远程控制 | 内置当前机器播放器的独立控制通道，面向 mpv/IINA | `[remote_control] enable = yes` 默认开启；控制当前播放器的暂停、继续、seek、停止和消息显示，不建立房间、不让多台设备互相跟随。 |
-| 实时进度回传 | mpv/IINA 可在播放中回传进度和暂停状态 | 由 `[dev] playing_feedback_*` 控制；其他播放器仍可在退出时回传最终进度。 |
+| Emby 控制台远程控制 | 内置当前机器播放器的独立控制通道，面向 mpv 系列 | `[remote_control] enable = yes` 默认开启；控制当前播放器的暂停、继续、seek、停止和消息显示，不建立房间、不让多台设备互相跟随。 |
+| 实时进度回传 | mpv 系列 可在播放中回传进度和暂停状态 | 由 `[dev] playing_feedback_*` 控制；普通进度回传在实时通道不可用时兜底。 |
 | 同步观看房间 | **不包含** | 本分支不提供房间、参与者、同步播放或跟随观看能力；该能力请使用独立项目 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether)。 |
 | 旁线功能 | **不作为本分支能力提供** | 不承诺豆瓣/Bangumi、Simkl/Trakt、聚合搜索等能力；不要把上游 README 或其他实验分支的旧文案复制到这里。 |
 
 ## 主要能力
 
-- 从 Emby/Jellyfin 网页调用本地播放器；脚本保留部分 Plex 兼容逻辑，具体以实际页面和接口为准。
+- 从 Emby 网页启动 mpv、mpv.net 或目录内的 mpv_embed。可在脚本菜单切换回网页播放器。
 - 支持网络播放、读取硬盘模式、服务端路径到本地/挂载路径的转换，以及 `.strm` 直连或本地定位。
 - 支持单集和播放列表连续播放；可按版本关键词选择视频并尝试保持下一集版本。
 - 支持外挂字幕、字幕缓存、日志和播放器按路径选择等配置化能力。
-- mpv、mpv.net、PotPlayer、MPC-HC、MPC-BE、VLC、IINA 等播放器可以通过 `[exe]` 配置；实时反馈主要面向 mpv/IINA，播放器差异见 [FUNCTIONS.md](FUNCTIONS.md)。
+- 显式播放列表按当前条目取相邻最多 200 项。不同目录的同名视频按媒体源区分，切集后分别回传。
+- 可选用 mpv 脚本发送 `script-message intro-start-sec 75.5`，让 ETLP 在本次服务运行期间记住同一服务器、用户、剧集和季的片头位置。发送 `0` 清除。已有续播位置或章节时优先使用原信息。
 
 ## 安装与启动
 
 ### 1. 安装浏览器脚本
 
 1. 安装 Tampermonkey 或 Violentmonkey。
-2. 按需安装一个频道的 [stable 用户脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/stable/user_script/embyToLocalPlayer.user.js) 或 [beta 用户脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js)，刷新 Emby/Jellyfin 页面。两者不要同时安装。
+2. 按需安装一个频道的 [stable 用户脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/stable/user_script/embyToLocalPlayer.user.js) 或 [beta 用户脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js)，刷新 Emby 页面。两者不要同时安装。
 3. 从 [GitCode Releases](https://gitcode.com/h0pe14o/embyToLocalPlayer/releases) 选择对应频道的 Release，下载 `etlp-remote-control-stable.zip` 或 `etlp-remote-control-beta.zip` 及其 `.sha256`，解压到英文路径；GitCode 不可用时可从 [GitHub Releases](https://github.com/hope140/embyToLocalPlayer/releases) 获取。发布包包含 `python_embed` 的 Windows Python 3.9 x86 运行时、`third_party/*.whl` 依赖、`embyToLocalPlayer_config.ini` 和 Windows 启动脚本；首次启动只会从包内本地准备依赖，不会联网下载。
 
 ### 2. Windows
@@ -134,12 +135,21 @@ python3 embyToLocalPlayer.py
 
 ## 基础模式与配置
 
-所有配置位于 `embyToLocalPlayer_config.ini`；修改后重启本地服务。
+配置示例为 `embyToLocalPlayer_config.ini`。如果目录中有平台专用 INI 或 `embyToLocalPlayer.ini`，先查看启动日志中的实际配置文件。修改后重启本地服务。
+
+### 选择播放器与升级
+
+1. 在 `[exe]` 将 `mpv` 或 `mpve` 指向可用的 mpv 或 mpv.net，再把 `[emby] player` 设为对应别名。示例默认选 `mpv`。播放器需要单独准备。
+2. 也可以将 mpv 放在程序目录的 `mpv_embed/mpv.exe`。ETLP 自动识别新放入的程序，选择结果只在运行时生效。路径规则 `[dev] player_by_path` 仍可指向其他 mpv 别名。
+3. 升级时保留原有 INI。若旧选择不可用，ETLP 尝试已配置的 mpv 系列程序，全部不可用时网页提示检查路径。历史下载任务不会恢复，原有媒体、下载目录及旧配置由用户保管。
+4. 本地测试应配套安装仓库里的 [用户脚本](user_script/embyToLocalPlayer.user.js)，再刷新 Emby 网页。脚本和程序完成发布后才能通过原频道取得这些改动。
+
+按需设置 `[playlist] prefetch_host` 和 `prefetch_percent`。默认值 `100` 关闭 HTTP 预取。匹配服务器且播放进度超过设置的百分比时，ETLP 读取下一集开头 8% 和末尾 2% 后丢弃数据。此功能会消耗流量，挂载盘预热和 STRM 字幕缓存各用自己的开关。
 
 ### 读取硬盘模式与路径转换
 
 - 浏览器脚本的 `mountDiskEnable` 控制是否把媒体交给本地/挂载文件；`webPlayerEnable` 可保留网页播放器。
-- `[src]` 与 `[dst]` 使用同名键成对配置：把 Emby/Jellyfin 显示的服务端前缀替换为客户端本地前缀。客户端必须确实能访问目标文件或挂载点。
+- `[src]` 与 `[dst]` 使用同名键成对配置：把 Emby 显示的服务端前缀替换为客户端本地前缀。客户端必须确实能访问目标文件或挂载点。
 - `force_disk_mode_path` 可按服务端路径前缀强制读取硬盘模式；`path_check` 控制路径转换时是否额外检查文件存在。
 
 ### CloudDrive2 STRM 前置条件
@@ -182,9 +192,9 @@ playing_feedback_host =
 enable = yes
 ```
 
-- `playing_feedback_enable` 控制 mpv/IINA 的实时进度和暂停状态回传；`playing_feedback_interval` 最低为 10 秒；`playing_feedback_host` 可限制生效的服务器域名关键字。
-- `[emby] update_progress` 控制播放器退出后的最终进度回传。
-- `[remote_control] enable` 控制当前 mpv/IINA 的 Emby 控制台通道。服务端需要识别到对应活动会话和能力声明，网页控制台按钮才会出现；关闭它不会关闭普通播放或最终进度回传。
+- `playing_feedback_enable` 控制 mpv 系列 的实时进度和暂停状态回传；`playing_feedback_interval` 最低为 10 秒；`playing_feedback_host` 可限制生效的服务器域名关键字。
+- `[emby] update_progress` 控制普通最终回传。普通实时通道已成功上报停止时直接结束，失败时尝试完整回传。远控会话按独立的播放身份收尾。
+- `[remote_control] enable` 控制当前 mpv 系列 的 Emby 控制台通道。服务端需要识别到对应活动会话和能力声明，网页控制台按钮才会出现；关闭它不会关闭普通播放或最终进度回传。
 
 更多配置、模块导航、支持矩阵和边界约束见 [FUNCTIONS.md](FUNCTIONS.md)。
 

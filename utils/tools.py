@@ -1,14 +1,13 @@
-import json
 import math
+import ntpath
 import os.path
 import re
-import signal
+import shutil
 import subprocess
 import threading
 import time
 from collections import defaultdict
 from numbers import Real
-from typing import Union
 
 import unicodedata
 
@@ -26,110 +25,6 @@ def logger_setup(api_key, netloc):
     MyLogger.netloc_replace = MyLogger.mix_host_gen(netloc)
 
 
-def safe_deleter(file, ext: Union[str, list, tuple] = ('mkv', 'mp4', 'srt', 'ass', 'strm')):
-    ext = [ext] if isinstance(ext, str) else ext
-    *_, f_ext = os.path.splitext(file)
-    if f_ext.replace('.', '') in ext and os.path.exists(file):
-        os.remove(file)
-        return True
-
-
-def clean_tmp_dir():
-    tmp = os.path.join(configs.cwd, '.tmp')
-    if os.path.isdir(tmp):
-        for entry in os.scandir(tmp):
-            if entry.is_file():
-                os.remove(entry.path)
-
-
-def scan_cache_dir():
-    """:return dict(_id=i.name, path=i.path, stat=i.stat())"""
-    return [dict(_id=i.name, path=i.path, stat=i.stat()) for i in os.scandir(configs.cache_path) if i.is_file()]
-
-
-def load_json_file(file, error_return='list', encoding='utf-8', silence=False):
-    try:
-        with open(file, encoding=encoding) as f:
-            _json = json.load(f)
-    except (FileNotFoundError, ValueError):
-        silence or _logger.info(f'load json file fail, fallback to {error_return}\n{file}')
-        return dict(list=[], dict={})[error_return]
-    else:
-        return _json
-
-
-def dump_json_file(obj, file, encoding='utf-8'):
-    with open(file, 'w', encoding=encoding) as f:
-        json.dump(obj, f, indent=2, ensure_ascii=False)
-
-
-def load_dict_jsons_in_folder(directory, required_key=None):
-    res = []
-    for filename in os.listdir(directory):
-        if not filename.lower().endswith('.json'):
-            continue
-
-        file_path = os.path.join(directory, filename)
-        js = load_json_file(file_path, error_return='dict')
-        if required_key and not required_key in js:
-            continue
-        res.append(js)
-
-    return res
-
-
-def create_sparse_file(path: str, size: int):
-    if os.path.exists(path):
-        raise FileExistsError('create_sparse_file: file should not exists')
-    if os.name != 'nt':
-        with open(path, 'wb') as f:
-            f.seek(size - 1)
-            f.write(b'\0')
-        return
-
-    import ctypes
-    from ctypes import wintypes
-
-    with open(path, 'wb') as f:
-        pass
-
-    FSCTL_SET_SPARSE = 0x900C4
-    GENERIC_WRITE = 0x40000000
-    OPEN_EXISTING = 3
-
-    handle = ctypes.windll.kernel32.CreateFileW(
-        wintypes.LPCWSTR(path),
-        GENERIC_WRITE,
-        0,
-        None,
-        OPEN_EXISTING,
-        0,
-        None
-    )
-
-    if handle == -1 or handle == ctypes.c_void_p(-1).value:
-        raise OSError('无法打开文件以设置稀疏属性')
-
-    bytes_returned = wintypes.DWORD(0)
-    res = ctypes.windll.kernel32.DeviceIoControl(
-        handle,
-        FSCTL_SET_SPARSE,
-        None, 0,
-        None, 0,
-        ctypes.byref(bytes_returned),
-        None
-    )
-
-    ctypes.windll.kernel32.CloseHandle(handle)
-
-    if not res:
-        raise OSError('设置稀疏属性失败')
-
-    with open(path, 'r+b') as f:
-        f.seek(size - 1)
-        f.write(b'\0')
-
-
 class ThreadWithReturnValue(threading.Thread):
     def __init__(self, group=None, target=None, name=None, args=(), kwargs=None, *, daemon=None):
         threading.Thread.__init__(self, group, target, name, args, kwargs, daemon=daemon)
@@ -145,7 +40,7 @@ class ThreadWithReturnValue(threading.Thread):
 
 
 def open_local_folder(data):
-    path = data.get('full_path') or data['info'][0]['content_path']
+    path = data['full_path']
     translate_path = translate_path_by_ini(path)
     path = os.path.normpath(translate_path)
     # isdir = os.path.isdir(path)
@@ -159,29 +54,6 @@ def open_local_folder(data):
         cmd = ['xdg-open', path] if isdir else ['xdg-open', os.path.dirname(path)]
     _logger.info('open local folder')
     subprocess.Popen(cmd)
-
-
-def kill_multi_process(name_re, not_re=None, executable_names=None):
-    if os.name == 'nt':
-        from utils.windows_tool import list_pid_and_cmd
-        if executable_names is None:
-            pid_cmd = list_pid_and_cmd(name_re)
-        else:
-            pid_cmd = list_pid_and_cmd(name_re, executable_names=executable_names)
-    else:
-        ps_out = subprocess.Popen(['ps', '-eo', 'pid,command'], stdout=subprocess.PIPE,
-                                  encoding='utf-8').stdout.readlines()
-        pid_cmd = [i.strip().split(maxsplit=1) for i in ps_out[1:]]
-        pid_cmd = [(int(pid), cmd) for (pid, cmd) in pid_cmd if re.search(name_re, cmd)]
-    pid_cmd = [(int(pid), cmd) for (pid, cmd) in pid_cmd if not re.search(not_re, cmd)] if not_re else pid_cmd
-    my_pids = (os.getpid(), os.getppid())
-    killed = False
-    for pid, _ in pid_cmd:
-        if pid not in my_pids:
-            _logger.info('kill', pid, _)
-            os.kill(pid, signal.SIGABRT)
-            killed = True
-    killed and time.sleep(1)
 
 
 def activate_window_by_pid(pid, sleep=0):
@@ -211,21 +83,6 @@ def force_disk_mode_by_path(file_path):
     check = file_path.startswith(ini_tuple)
     _logger.info('disk_mode check', check)
     return check
-
-
-def use_dandan_exe_by_path(file_path, data=None):
-    config = configs.raw
-    dandan = config['dandan'] if 'dandan' in config.sections() else {}
-    if not dandan or not file_path or not dandan.getboolean('enable'):
-        return False
-    enable_path = dandan.get('enable_path', '').replace('，', ',')
-    enable_path = [i.strip() for i in enable_path.split(',') if i]
-    source_path = data.get('source_path')
-    _file_path = f'{file_path} | {source_path}' if source_path else file_path
-    path_match = [path in _file_path for path in enable_path]
-    if any(path_match) or not enable_path:
-        return True
-    _logger.error(f'dandanplay {enable_path=} \n{path_match=}')
 
 
 def translate_path_by_ini(file_path, debug=False):
@@ -382,17 +239,46 @@ def preheat_local_media_paths(media_paths, limit=2):
         name='etlp-strm-next-preheat-coordinator', daemon=True).start()
 
 
-def get_player_cmd(media_path, file_path, data=None):
-    # emby source_path 是 strm 的内容
+class PlayerConfigError(ValueError):
+    """The configured player cannot be handled by the mpv IPC client."""
+
+
+_MPV_NAMES = {'mpv', 'mpv.exe', 'mpv.com', 'io.mpv.mpv'}
+_MPVNET_NAMES = {'mpvnet', 'mpvnet.exe', 'mpvnet.com', 'mpv.net', 'mpv.net.exe'}
+
+
+def is_mpvnet(exe):
+    return ntpath.basename(exe).casefold() in _MPVNET_NAMES
+
+
+def resolve_mpv_executable(file_path, data=None, *, check_exists=False):
+    """Resolve path rules and legacy INIs without launching an arbitrary program."""
     config = configs.raw
-    player = config['emby']['player']
-    try:
-        exe = config['exe'][player]
-    except KeyError:
-        raise ValueError(f'{player=}, {player} not found, check config ini file') from None
-    exe = config['dandan']['exe'] if use_dandan_exe_by_path(file_path, data=data) else exe
-    if player_by_path := select_player_by_path(file_path, data=data):
-        exe = config['exe'][player_by_path]
+    selected = select_player_by_path(file_path, data=data)
+    default = config.get('emby', 'player', fallback='mpv')
+    embedded = os.path.join(configs.cwd, 'mpv_embed', 'mpv.exe')
+    has_embed = os.path.isfile(embedded)
+    if has_embed and config.get('exe', 'mpv_embed', fallback='') != embedded:
+        # A freshly unpacked mpv_embed has historically taken precedence.
+        # Keep this decision local to playback, without rewriting a user's INI.
+        default = 'mpv_embed'
+    aliases = [selected or default, default, 'mpv_embed', 'mpv', 'mpve', 'mpvm', 'linux_mpv', 'flat_mpv']
+    for alias in dict.fromkeys(aliases):
+        exe = (embedded if alias == 'mpv_embed' and has_embed
+               else config.get('exe', alias, fallback='').strip())
+        if not exe or not (ntpath.basename(exe).casefold() in _MPV_NAMES or is_mpvnet(exe)):
+            continue
+        if check_exists and not shutil.which(exe):
+            continue
+        if alias != (selected or default):
+            _logger.warn('player setting unavailable, using configured mpv fallback')
+        return exe
+    raise PlayerConfigError('Configure an available mpv or mpv.net executable in [exe] and [emby] player')
+
+
+def get_player_cmd(media_path, file_path, data=None, *, executable=None):
+    config = configs.raw
+    exe = executable or resolve_mpv_executable(file_path, data)
     result = [exe, media_path]
     _logger.info('command line prepared')
     is_http_path = media_path.startswith('http')
@@ -649,7 +535,7 @@ def main_ep_intro_time(main_ep_info):
 
 
 def show_version_info(extra_data=None):
-    py_script_version = '2026.08.05-remote_control.1'
+    py_script_version = '2026.12.28'
     if not extra_data:
         return py_script_version
     gm_info = extra_data.get('gmInfo')
@@ -701,34 +587,6 @@ def sub_via_other_media_version(media_sources):
         if sub_index := sub_dict.get('Index'):
             sub_match[f"{source['Id']}"] = source['Id'], sub_index, sub_dict['Codec']
     return sub_match
-
-
-def show_confirm_button(message, width, height, result, fallback, timeout=3):
-    import tkinter as tk
-    res = fallback
-
-    def _main():
-        root = tk.Tk()
-        root.title('Confirm Button')
-        root.attributes('-topmost', True)
-        root.bind('<Motion>', lambda i: root.attributes('-topmost', False))
-        screenwidth = root.winfo_screenwidth()
-        screenheight = root.winfo_screenheight()
-        align_str = '%dx%d+%d+%d' % (width, height, (screenwidth - width) / 2, (screenheight - height) / 2)
-        root.geometry(align_str)
-        root.resizable(width=False, height=False)
-
-        def click():
-            nonlocal res
-            res = result
-            root.destroy()
-
-        tk.Button(root, height=height - 5, width=width - 5, text=message, command=click).pack()
-        root.after(timeout * 1000, root.destroy)
-        root.mainloop()
-
-    _main()
-    return res
 
 
 def debug_beep_win32(skip_debug=False):

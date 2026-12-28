@@ -1,6 +1,4 @@
 import json
-import os
-import tempfile
 import threading
 import unittest
 import urllib.error
@@ -10,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 import utils.http_server as http_server
+import utils.players as players
 import utils.net_tools as net_tools
 import utils.tools as tools
 
@@ -19,7 +18,7 @@ class HttpSecurityUnitTests(unittest.TestCase):
         for host in ('127.0.0.1', 'localhost', '[::1]'):
             with self.subTest(host=host):
                 request = net_tools.requests_urllib(
-                    f'http://{host}:58000/gui', _json={}, req_only=True)
+                    f'http://{host}:58000/embyToLocalPlayer', _json={}, req_only=True)
                 self.assertEqual(request.get_header('X-etlp-protocol'), '1')
 
     def test_non_loopback_bind_requires_strong_token_even_when_configured_local(self):
@@ -176,73 +175,58 @@ class HttpServerRouteTests(unittest.TestCase):
                     urllib.request.urlopen(request, timeout=3)
                 self.assertEqual(context.exception.code, 404)
 
-    def test_emby_and_plex_threads_use_parsed_payload(self):
-        raw = ConfigParser()
-        raw.read_dict({'gui': {'enable_path': '', 'without_confirm': 'no'}})
-        original_payload = {'server': 'raw payload'}
-        for route, parser_name in (
-                ('/embyToLocalPlayer/', 'parse_received_data_emby'),
-                ('/plexToLocalPlayer/', 'parse_received_data_plex')):
-            with self.subTest(route=route):
-                parsed_payload = {
-                    'server': 'parsed server',
-                    'server_version': '1',
-                    'mount_disk_mode': False,
-                    'netloc': 'media.example',
-                    'file_path': r'C:\Media\movie.mp4',
-                }
-                handler = object.__new__(http_server.UserScriptRequestHandler)
-                with mock.patch.object(http_server.configs, 'raw', raw), \
-                        mock.patch.object(http_server.configs, 'gui_is_enable', False), \
-                        mock.patch.object(http_server.configs, 'check_str_match', return_value=False), \
-                        mock.patch.object(http_server, parser_name, return_value=parsed_payload), \
-                        mock.patch.object(http_server.threading, 'Thread') as thread_cls:
-                    handler._dispatch_post(route, original_payload)
-
-                play_calls = [call for call in thread_cls.call_args_list
-                              if call.kwargs.get('target') is http_server.start_play]
-                self.assertEqual(len(play_calls), 1)
-                self.assertIs(play_calls[0].kwargs['args'][0], parsed_payload)
-                lease = http_server._current_playback_lease
-                if lease is not None:
-                    http_server._release_playback_lease(lease)
-
-    def _post_sparse(self, payload):
-        cache_dir = tempfile.mkdtemp()
-        raw = ConfigParser()
-        raw.read_dict({'dev': {'listen_on_localhost': 'yes'},
-                       'gui': {'server_cache_path': cache_dir}})
+    def test_emby_thread_uses_parsed_payload(self):
+        handler = object.__new__(http_server.UserScriptRequestHandler)
+        parsed = self._start_play_data()
         try:
-            with mock.patch.object(http_server.configs, 'raw', raw), \
-                    mock.patch.object(http_server.configs, 'update'), \
-                    mock.patch.object(http_server, 'create_sparse_file') as create:
-                status, body = self._post(
-                    '/action/sparse_file', payload,
-                    headers={'X-ETLP-Protocol': '1'})
-                return status, body, create.call_args
+            with mock.patch.object(http_server, 'resolve_mpv_executable', return_value='mpv.exe'), \
+                    mock.patch.object(http_server, 'parse_received_data_emby', return_value=parsed), \
+                    mock.patch.object(http_server.threading, 'Thread') as thread:
+                handler._dispatch_post('/embyToLocalPlayer/', {'server': 'raw payload'})
+                thread.assert_called_once()
+                calls = [call for call in thread.call_args_list
+                         if call.kwargs.get('target') is http_server.start_play]
+                self.assertEqual(len(calls), 1)
+                self.assertIs(calls[0].kwargs['args'][0], parsed)
+                self.assertEqual(calls[0].kwargs['args'][2], 'mpv.exe')
         finally:
-            os.rmdir(cache_dir)
+            lease = http_server._current_playback_lease
+            if lease is not None:
+                http_server._release_playback_lease(lease)
 
-    def test_sparse_file_rejects_traversal_and_invalid_size(self):
-        for payload in (
-                {'name': '../escape.bin', 'size': 1},
-                {'name': r'..\escape.bin', 'size': 1},
-                {'name': '/absolute/escape.bin', 'size': 1},
-                {'name': 'valid.bin', 'size': -1},
-                {'name': 'valid.bin', 'size': True},
-        ):
-            with self.subTest(payload=payload):
-                status, _, create_args = self._post_sparse(payload)
-                self.assertEqual(status, 400)
-                self.assertIsNone(create_args)
+    def test_non_emby_route_is_never_dispatched(self):
+        for suffix in ('', '/'):
+            with mock.patch.object(http_server, '_start_playback_thread') as start:
+                status, _ = self._post('/plexToLocalPlayer' + suffix, {},
+                                       headers={'X-ETLP-Protocol': '1'})
+                self.assertEqual(status, 404)
+                start.assert_not_called()
 
-    def test_sparse_file_accepts_plain_name_and_positive_size(self):
-        status, body, create_args = self._post_sparse({'name': 'valid.bin', 'size': 8})
-        self.assertEqual(status, 200)
-        self.assertEqual(json.loads(body), {'sparse_file': True})
-        target, size = create_args.args
-        self.assertEqual(size, 8)
-        self.assertEqual(os.path.basename(target), 'valid.bin')
+    def test_missing_mpv_configuration_is_reported_and_releases_lease(self):
+        with mock.patch.object(http_server, 'parse_received_data_emby', return_value=self._start_play_data()), \
+                mock.patch.object(tools.shutil, 'which', return_value=None):
+            status, body = self._post('/embyToLocalPlayer', {}, headers={'X-ETLP-Protocol': '1'})
+        self.assertEqual(status, 422)
+        self.assertEqual(json.loads(body), {'error': 'mpv_not_configured'})
+        self.assertFalse(http_server.player_is_running)
+
+    def test_removed_download_and_sparse_routes_always_return_404(self):
+        for route in ('/dl', '/gui', '/pl', '/action/sparse_file'):
+            for suffix in ('', '/'):
+                with self.subTest(path=route + suffix), \
+                        mock.patch.object(http_server, '_start_playback_thread') as start:
+                    status, _ = self._post(
+                        route + suffix, {'name': 'movie.mkv', 'size': 500, 'gui_cmd': 'play'},
+                        headers={'X-ETLP-Protocol': '1'})
+                    self.assertEqual(status, 404)
+                    start.assert_not_called()
+
+    def test_old_task_manager_request_does_not_start_a_player(self):
+        with mock.patch.object(http_server, '_start_playback_thread') as start:
+            status, _ = self._post('/embyToLocalPlayer', {'showTaskManager': True},
+                                   headers={'X-ETLP-Protocol': '1'})
+        self.assertEqual(status, 400)
+        start.assert_not_called()
 
     def test_media_extension_requires_dot_suffix(self):
         allowed = http_server.UserScriptRequestHandler._is_allowed_media_extension
@@ -259,6 +243,8 @@ class HttpServerRouteTests(unittest.TestCase):
 
     def _start_play_data(self):
         return {
+            'server': 'emby', 'scheme': 'https', 'api_key': 'token',
+            'total_sec': 3000, 'basename': 'movie.mkv',
             'file_path': 'movie.mkv',
             'media_path': 'movie.mkv',
             'start_sec': 0,
@@ -272,9 +258,10 @@ class HttpServerRouteTests(unittest.TestCase):
     def test_second_play_request_returns_playback_busy_conflict(self):
         http_server.player_is_running = True
         try:
-            with mock.patch.object(http_server.configs, 'update'):
+            with mock.patch.object(http_server.configs, 'update'), \
+                    mock.patch.object(http_server, 'parse_received_data_emby', return_value=self._start_play_data()):
                 status, body = self._post(
-                    '/gui', {'gui_cmd': 'play'},
+                    '/embyToLocalPlayer', {},
                     headers={'X-ETLP-Protocol': '1'})
         finally:
             http_server.player_is_running = False
@@ -310,7 +297,8 @@ class HttpServerRouteTests(unittest.TestCase):
                 results.append('started')
 
         workers = [threading.Thread(target=submit_playback) for _ in range(2)]
-        with mock.patch.object(http_server.threading, 'Thread', FakeThread):
+        with mock.patch.object(http_server.threading, 'Thread', FakeThread), \
+                mock.patch.object(http_server, 'resolve_mpv_executable', return_value='mpv.exe'):
             for worker in workers:
                 worker.start()
             for worker in workers:
@@ -326,7 +314,7 @@ class HttpServerRouteTests(unittest.TestCase):
             if lease is not None:
                 http_server._release_playback_lease(lease)
 
-    def test_direct_popen_holds_playback_until_process_exits(self):
+    def test_mpv_without_ipc_holds_playback_until_process_exits(self):
         process_started = threading.Event()
         process_exit = threading.Event()
 
@@ -344,14 +332,16 @@ class HttpServerRouteTests(unittest.TestCase):
         worker = threading.Thread(target=http_server.start_play, args=(data,))
         try:
             with mock.patch.object(http_server, 'ThreadWithReturnValue', return_value=episode_thread), \
-                    mock.patch.object(http_server, 'get_player_cmd', return_value=['test-player.exe', 'movie.mkv']), \
-                    mock.patch.object(http_server.subprocess, 'Popen', return_value=process) as popen, \
-                    mock.patch.object(http_server, 'activate_window_by_pid'):
+                    mock.patch.object(http_server, 'get_player_cmd', return_value=['mpv.exe', 'movie.mkv']), \
+                    mock.patch.object(players.subprocess, 'Popen', return_value=process) as popen, \
+                    mock.patch.object(players, 'init_player_instance', return_value=None), \
+                    mock.patch.object(players, 'activate_window_by_pid'):
                 worker.start()
                 self.assertTrue(process_started.wait(timeout=2))
                 self.assertTrue(http_server.player_is_running)
                 self.assertEqual(http_server.start_play(data), {'error': 'playback_busy'})
-                popen.assert_called_once_with(['test-player.exe', 'movie.mkv'])
+                popen.assert_called_once()
+                self.assertEqual(popen.call_args.args[0][:2], ['mpv.exe', 'movie.mkv'])
                 process_exit.set()
                 worker.join(timeout=2)
                 self.assertFalse(worker.is_alive())
@@ -366,20 +356,21 @@ class HttpServerRouteTests(unittest.TestCase):
             if lease is not None:
                 http_server._release_playback_lease(lease)
 
-    def test_direct_popen_failure_releases_playback(self):
+    def test_mpv_launch_failure_releases_playback(self):
         episode_thread = mock.Mock()
         data = self._start_play_data()
         with mock.patch.object(http_server, 'ThreadWithReturnValue', return_value=episode_thread), \
-                mock.patch.object(http_server, 'get_player_cmd', return_value=['test-player.exe', 'movie.mkv']), \
-                mock.patch.object(http_server.subprocess, 'Popen', side_effect=OSError('start failed')), \
-                mock.patch.object(http_server, 'activate_window_by_pid'):
+                mock.patch.object(http_server, 'get_player_cmd', return_value=['mpv.exe', 'movie.mkv']), \
+                mock.patch.object(players.subprocess, 'Popen', side_effect=OSError('start failed')), \
+                mock.patch.object(players, 'init_player_instance', return_value=None), \
+                    mock.patch.object(players, 'activate_window_by_pid'):
             with self.assertRaises(OSError):
                 http_server.start_play(data)
         self.assertFalse(http_server.player_is_running)
 
     def test_start_play_resets_player_is_running_when_get_player_cmd_fails(self):
         raw = ConfigParser()
-        raw.read_dict({'dev': {'one_instance_mode': 'yes'}})
+        raw.read_dict({'dev': {}})
         with mock.patch.object(http_server, 'player_is_running', False), \
                 mock.patch.object(http_server.configs, 'raw', raw), \
                 mock.patch.object(http_server, 'ThreadWithReturnValue') as thread_cls, \
@@ -387,11 +378,11 @@ class HttpServerRouteTests(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 http_server.start_play(self._start_play_data())
             self.assertFalse(http_server.player_is_running)
-        thread_cls.return_value.start.assert_called_once_with()
+        thread_cls.assert_not_called()
 
     def test_start_play_resets_player_is_running_when_player_start_fails(self):
         raw = ConfigParser()
-        raw.read_dict({'dev': {'one_instance_mode': 'yes'}})
+        raw.read_dict({'dev': {}})
         manager = mock.Mock()
         manager.start_player.side_effect = RuntimeError('start failed')
         with mock.patch.object(http_server, 'player_is_running', False), \
@@ -406,23 +397,20 @@ class HttpServerRouteTests(unittest.TestCase):
 
     def test_start_play_resets_player_is_running_when_stop_sec_fails(self):
         raw = ConfigParser()
-        raw.read_dict({'dev': {'one_instance_mode': 'yes'}})
-        start_player = mock.Mock(return_value={'handle': object()})
-        stop_sec = mock.Mock(side_effect=RuntimeError('stop failed'))
-        with mock.patch.object(http_server, 'player_is_running', False), \
-                mock.patch.object(http_server.configs, 'raw', raw), \
-                mock.patch.object(http_server, 'ThreadWithReturnValue'), \
-                mock.patch.object(http_server, 'get_player_cmd', return_value=['vlc.exe', 'movie.mkv']), \
-                mock.patch.object(http_server, 'start_player_func_dict', {'vlc': start_player}), \
-                mock.patch.object(http_server, 'stop_sec_func_dict', {'vlc': stop_sec}), \
+        raw.read_dict({'dev': {}})
+        manager = mock.Mock(player_kwargs={'mpv': object()})
+        with mock.patch.object(http_server, 'get_player_cmd', return_value=['mpv.exe', 'movie.mkv']), \
+                mock.patch.object(http_server, 'PlayerManager', return_value=manager), \
+                mock.patch.object(http_server, 'stop_sec_mpv', side_effect=RuntimeError('stop failed')), \
                 mock.patch.object(http_server.configs, 'check_str_match', return_value=False):
             with self.assertRaises(RuntimeError):
                 http_server.start_play(self._start_play_data())
             self.assertFalse(http_server.player_is_running)
+            manager.stop_realtime_playing_feedback.assert_called_once()
 
     def test_start_play_resets_player_is_running_when_playlist_join_fails(self):
         raw = ConfigParser()
-        raw.read_dict({'dev': {'one_instance_mode': 'yes'}})
+        raw.read_dict({'dev': {}})
         manager = mock.Mock()
         thread = mock.Mock()
         thread.join.side_effect = RuntimeError('list failed')
@@ -436,13 +424,31 @@ class HttpServerRouteTests(unittest.TestCase):
                 http_server.start_play(self._start_play_data())
             self.assertFalse(http_server.player_is_running)
 
+    def test_single_playback_finishes_once_without_requesting_a_playlist(self):
+        data = self._start_play_data()
+        data.update(server='emby', scheme='https', total_sec=3000,
+                    _playing_feedback_started=True)
+        with mock.patch.object(http_server, 'ThreadWithReturnValue') as thread, \
+                mock.patch.object(http_server, 'get_player_cmd', return_value=['mpv.exe', 'movie.mkv']), \
+                mock.patch.object(http_server, 'stop_sec_mpv', return_value=100), \
+                mock.patch.object(http_server, 'PlayerManager', return_value=mock.Mock(player_kwargs={'mpv': object()})), \
+                mock.patch.object(http_server.configs, 'check_str_match', return_value=False), \
+                mock.patch.object(http_server, 'realtime_playing_request_sender', return_value=True) as end, \
+                mock.patch.object(http_server, 'update_server_playback_progress') as update:
+            http_server.start_play(data)
+        thread.assert_not_called()
+        data.pop('_playing_feedback_started')
+        end.assert_called_once_with(data=data, cur_sec=100, method='end', is_paused=False)
+        update.assert_not_called()
+        self.assertFalse(http_server.player_is_running)
+
     def test_start_play_failed_realtime_stop_uses_full_fallback_for_short_unknown_watch(self):
         raw = ConfigParser()
-        raw.read_dict({'dev': {'one_instance_mode': 'yes'}})
+        raw.read_dict({'dev': {}})
         thread = mock.Mock()
         thread.join.return_value = [{'file_path': 'movie.mkv'}]
         feedback_manager = mock.Mock()
-        start_player = mock.Mock(return_value={'mpv': object()})
+        feedback_manager.player_kwargs = {'mpv': object()}
         stop_sec = mock.Mock(return_value=10)
         data = self._start_play_data()
         data.update({
@@ -453,17 +459,16 @@ class HttpServerRouteTests(unittest.TestCase):
         })
         with mock.patch.object(http_server, 'player_is_running', False), \
                 mock.patch.object(http_server.configs, 'raw', raw), \
-                mock.patch.object(http_server.configs, 'gui_is_enable', False), \
                 mock.patch.object(http_server, 'ThreadWithReturnValue', return_value=thread), \
                 mock.patch.object(http_server, 'get_player_cmd', return_value=['mpv.exe', 'movie.mkv']), \
-                mock.patch.object(http_server, 'start_player_func_dict', {'mpv': start_player}), \
-                mock.patch.object(http_server, 'stop_sec_func_dict', {'mpv': stop_sec}), \
+                mock.patch.object(http_server, 'stop_sec_mpv', stop_sec), \
                 mock.patch.object(http_server, 'PlayerManager', return_value=feedback_manager), \
                 mock.patch.object(http_server.configs, 'check_str_match', return_value=False), \
                 mock.patch.object(http_server, 'realtime_playing_request_sender', return_value=False), \
                 mock.patch.object(http_server, 'update_server_playback_progress') as update:
             http_server.start_play(data)
 
+        data.pop('_playing_feedback_started')
         update.assert_called_once_with(stop_sec=10, data=data)
         self.assertNotIn('update_success', data)
         self.assertFalse(http_server.player_is_running)

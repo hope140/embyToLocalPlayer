@@ -225,7 +225,7 @@ test('logger handles cycles, deep values, throwing getters, and proxies without 
     assert.equal(output.includes('getter should be omitted'), false);
 });
 
-test('sendDataToLocalServer reports only a validated playback busy response', () => {
+test('sendDataToLocalServer reports only validated busy and mpv configuration errors', () => {
     let request;
     const alerts = [];
     const logs = [];
@@ -248,7 +248,11 @@ test('sendDataToLocalServer reports only a validated playback busy response', ()
     request.onload({ status: 409, responseText: JSON.stringify({ error: 'other' }) });
     request.onload({ status: 500, responseText: JSON.stringify({ error: 'playback_busy' }) });
     request.onload({ status: 409, responseText: 'not-json' });
+    request.onload({ status: 422, responseText: JSON.stringify({ error: 'playback_busy' }) });
     assert.deepEqual(alerts, ['已有播放正在进行中，请先关闭当前播放器后再播放']);
+    request.onload({ status: 422, responseText: JSON.stringify({ error: 'mpv_not_configured' }) });
+    assert.equal(alerts.length, 2);
+    assert.match(alerts[1], /mpv\.net.*\[exe\]/);
 });
 
 test('play notification keeps static markup and inserts dynamic values as text', () => {
@@ -347,7 +351,7 @@ function loadPlaybackInfo({
     failProbe = false, pendingMetadataChange = false,
 } = {}) {
     const lookup = extract('    async function apiClientGetWithCache', '    async function deailWithItemInfo');
-    const interception = extract('    unsafeWindow.fetch = async', '    function initXMLHttpRequest');
+    const interception = extract('    unsafeWindow.fetch = async', '    setModeSwitchMenu(etlpStorageKeys.webPlayerEnable');
     const effects = [];
     const requests = [];
     const calls = [];
@@ -417,6 +421,51 @@ function loadPlaybackInfo({
     return { probe, getPlaybackInfo: ApiClient.getPlaybackInfo, native, effects, requests, calls, logs };
 }
 
+test('large explicit queues retain order and selected source within the local HTTP body limit', async () => {
+    const snippet = extract('    async function embyToLocalPlayer(', '    async function apiClientGetWithCache(');
+    const posted = [];
+    const client = { _appName: 'Emby Web', _serverAddress: 'http://example.test', _serverVersion: '4.11',
+        _userAuthInfo: { AccessToken: 'SKIP_PRIVATE_STATE' } };
+    const send = vm.runInNewContext(snippet + '\nembyToLocalPlayer', {
+        ApiClient: client, localStorage: { getItem: () => 'true' }, etlpStorageKeys: {},
+        removeErrorWindowsMultiTimes: () => {}, TextEncoder,
+        sendDataToLocalServer: data => posted.push(data),
+    });
+    const rows = Array.from({ length: 1000 }, (_, n) => ({
+        Id: String(n + 1), Overview: '剧集简介'.repeat(150),
+        MediaSources: [{ Id: 'source-' + (n + 1), Path: '/library/show.mkv' }],
+    }));
+    const playback = { MediaSources: rows[679].MediaSources };
+    const extra = { playlistInfo: rows, episodesInfo: rows, mainEpInfo: rows[679] };
+    await send('/emby/Items/680/PlaybackInfo', {}, playback, extra);
+    assert.equal(posted.length, 1);
+    const body = JSON.stringify(posted[0]);
+    assert.ok(Buffer.byteLength(body) <= 1024 * 1024);
+    assert.equal(body.includes('SKIP_PRIVATE_STATE'), false);
+    assert.deepEqual(Array.from(posted[0].extraData.playlistInfo, row => row.Id), rows.map(row => row.Id));
+    assert.equal(posted[0].extraData.mainEpInfo.Id, '680');
+    assert.equal(posted[0].extraData.episodesInfo[0].MediaSources[0].Id, 'source-680');
+    assert.equal(extra.episodesInfo.length, 1000);
+    assert.ok(rows[679].Overview);
+});
+
+test('item and season lookups request chapters and alternate media sources', async () => {
+    const source = extract('    async function apiClientGetWithCache', '    async function getPlaybackWithCace');
+    const seen = [];
+    const ApiClient = {
+        _serverInfo: { UserId: 'user' },
+        getItem: (user, id, options) => seen.push([user, id, options]),
+        getEpisodes: (id, options) => seen.push([id, options.SeasonId, options]),
+    };
+    const lookup = vm.runInNewContext(source + '\napiClientGetWithCache', { ApiClient, logger: loadLogger().logger });
+    await lookup('item', [], 'getItem');
+    await lookup('season', [], 'getEpisodes');
+    assert.deepEqual(seen.map(row => row.slice(0, 2)), [['user', 'item'], ['season', 'season']]);
+    for (const [, , options] of seen) {
+        assert.deepEqual(options.Fields.split(','), ['MediaSources', 'Path', 'AlternateMediaSources', 'Chapters']);
+    }
+});
+
 test('Emby media-source lookup sends the current user and explicit metadata mode, without interception effects', async () => {
     const oldShape = loadPlaybackInfo();
     await assert.rejects(oldShape.getPlaybackInfo('42', { UserId: 'current-test-user' }), /PlaybackInfo failed/);
@@ -444,22 +493,25 @@ test('Emby media-source lookup sends the current user and explicit metadata mode
     }
 });
 
-test('unknown Emby user and Jellyfin keep their original PlaybackInfo call shape', async () => {
-    for (const scenarios of [{ currentUserId: null, savedUserId: null }, { server: 'jellyfin' }]) {
-        const { probe, requests, calls, effects } = loadPlaybackInfo(scenarios);
-        if (scenarios.server === 'jellyfin') {
-            await probe('42');
-        } else {
-            await assert.rejects(probe('42'), /PlaybackInfo failed/);
-        }
-        assert.deepEqual(calls, [['42']]);
-        assert.equal(requests.length, 1);
-        assert.equal(requests[0].url.searchParams.has('UserId'), false);
-        assert.deepEqual(effects, []);
+test('unknown Emby user keeps the original PlaybackInfo call shape', async () => {
+    const { probe, requests, calls, effects } = loadPlaybackInfo({ currentUserId: null, savedUserId: null });
+    await assert.rejects(probe('42'), /PlaybackInfo failed/);
+    assert.deepEqual(calls, [['42']]);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].url.searchParams.has('UserId'), false);
+    assert.deepEqual(effects, []);
+});
+
+test('other web clients retain native playback without ETLP cache, overlay or XHR hooks', async () => {
+    for (const server of ['jellyfin', 'plex', 'unknown']) {
+        const client = loadPlaybackInfo({ server });
+        assert.equal((await client.native(true)).status, 200);
+        assert.equal(client.requests.length, 1);
+        assert.deepEqual(client.calls, []);
+        assert.deepEqual(client.effects, []);
     }
-    const jellyfin = loadPlaybackInfo({ server: 'jellyfin' });
-    assert.equal((await jellyfin.native()).status, 200);
-    assert.deepEqual(jellyfin.effects, ['DOM file name', 'DOM open folder', 'interceptor cache']);
+    assert.doesNotMatch(SOURCE, /showTaskManager|etlpTaskManager|showGuiMenu/);
+    assert.doesNotMatch(SOURCE, /XMLHttpRequest\.prototype|plexToLocalPlayer|@match\s+https:\/\/app\.plex\.tv/);
 });
 
 test('native playback triggers ETLP once; native peek and browser playback stay on Emby Web', async () => {

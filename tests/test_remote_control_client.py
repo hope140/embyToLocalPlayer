@@ -1435,7 +1435,7 @@ class RemoteControlClientTests(unittest.TestCase):
             data={
                 'server': 'emby', 'scheme': 'https', 'netloc': 'media.test',
                 'api_key': 'token', 'user_id': 'user',
-            }, player_name='mpv', player_path='mpv'
+            }
         )
         manager.player_kwargs = {'mpv': self.player}
         fake_client = mock.Mock()

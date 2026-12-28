@@ -1,33 +1,28 @@
 import json
-import multiprocessing
 import os
 import re
 import socket
-import subprocess
 import threading
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 from http.server import HTTPServer
 from socketserver import ThreadingMixIn
 
-from utils.data_parser import parse_received_data_emby, parse_received_data_plex, list_episodes
+from utils.data_parser import parse_received_data_emby, list_episodes
 from utils.clouddrive2_gateway import (CloudDrive2Gateway, GatewayRouteDecision,
                                        configure_gateway, gateway)
-from utils.downloader import DownloadManager
 from utils.http_security import (ETLP_PROTOCOL_HEADER, bearer_token_valid,
                                  is_loopback_address, protocol_header_valid)
 from utils.net_tools import (realtime_playing_request_sender, update_server_playback_progress)
 from utils.player_manager import PlayerManager
-from utils.players import start_player_func_dict, stop_sec_func_dict
+from utils.players import stop_sec_mpv
 from utils.tools import (configs, MyLogger, open_local_folder,
-                         activate_window_by_pid, get_player_cmd, ThreadWithReturnValue,
-                         create_sparse_file)
+                         PlayerConfigError, resolve_mpv_executable, get_player_cmd, ThreadWithReturnValue)
 
 player_is_running = False
 player_state_lock = threading.Lock()
 _current_playback_lease = None
 logger = MyLogger()
-dl_manager = DownloadManager(configs.cache_path, speed_limit=configs.speed_limit)
 miss_runtime_start_sec = {}
 
 
@@ -66,7 +61,8 @@ def _start_playback_thread(data):
     if lease is None:
         raise PlaybackBusyError
     try:
-        thread = threading.Thread(target=start_play, args=(data, lease), daemon=True)
+        executable = resolve_mpv_executable(data['file_path'], data, check_exists=True)
+        thread = threading.Thread(target=start_play, args=(data, lease, executable), daemon=True)
         thread.start()
     except BaseException:
         _release_playback_lease(lease)
@@ -119,12 +115,9 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
         'srt sub ass ssa vtt sbv smi sami mpl txt dks pjs stl usf cdg idx ttml'.split()
     )
     POST_ROUTES = {
-        '/gui', '/gui/', '/dl', '/dl/', '/pl', '/pl/',
         '/embyToLocalPlayer', '/embyToLocalPlayer/',
-        '/plexToLocalPlayer', '/plexToLocalPlayer/',
         '/openFolder', '/openFolder/',
         '/shutdown', '/shutdown/',
-        '/action/sparse_file',
     }
     # .strm pointer files are plain text; the media location is on the first
     # line.  Bound both the read and the redirected URL so a corrupt pointer
@@ -204,14 +197,6 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         return True
 
-    def _post_response(self, msg=None, status=200):
-        return self._send_json_response(msg, status)
-
-    def _post_resopne(self, msg=None, status=200):
-        """Backward-compatible typo alias for the single-response helper."""
-
-        return self._post_response(msg, status)
-
     def _send_error(self, status, message):
         self._send_json_response({'error': message}, status)
 
@@ -262,15 +247,6 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
 
     def _authorize_post(self, path):
         loopback = is_loopback_address(self._client_ip())
-        if path == '/action/sparse_file' and not loopback:
-            token = self._server_token()
-            if not token:
-                self._send_error(401, 'Authorization required')
-            elif not bearer_token_valid(self._header('Authorization'), token):
-                self._send_error(401, 'Authorization invalid')
-            else:
-                return True
-            return False
         if not loopback:
             self._send_error(403, 'local action requires a loopback client')
             return False
@@ -279,102 +255,15 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
             return False
         return True
 
-    @staticmethod
-    def _validate_sparse_request(data, cache_dir):
-        name = data.get('name') if isinstance(data, dict) else None
-        size = data.get('size') if isinstance(data, dict) else None
-        if (not isinstance(name, str) or not name.strip() or name in ('.', '..')
-                or os.path.isabs(name) or os.path.splitdrive(name)[0]
-                or os.path.basename(name) != name or '/' in name or '\\' in name):
-            raise ValueError('name must be a plain file name')
-        if isinstance(size, bool) or not isinstance(size, int) or size <= 0:
-            raise ValueError('size must be a positive integer')
-
-        cache_root = os.path.realpath(cache_dir)
-        target = os.path.realpath(os.path.join(cache_root, name))
-        try:
-            common_root = os.path.commonpath((cache_root, target))
-        except ValueError:
-            raise ValueError('sparse file path is outside the cache directory') from None
-        if os.path.normcase(common_root) != os.path.normcase(cache_root):
-            raise ValueError('sparse file path is outside the cache directory')
-        return target, size
-
     def _dispatch_post(self, path, data):
         canonical_path = path.rstrip('/') or '/'
         if canonical_path == '/shutdown':
             return {'shutdown': True}
 
-        if canonical_path == '/action/sparse_file':
-            cache_dir = configs.raw.get('gui', 'server_cache_path', fallback='')
-            if not cache_dir:
-                logger.error('gui[server_cache_path] missing, check it')
-                raise ValueError('server cache path is not configured')
-            target, size = self._validate_sparse_request(data, cache_dir)
-            create_sparse_file(target, size)
-            return {'sparse_file': True}
-
-        if canonical_path in ('/gui', '/dl', '/pl'):
-            gui_cmd = data.get('gui_cmd')
-            if gui_cmd == 'play':
-                logger.info('http action', canonical_path, gui_cmd)
-                _start_playback_thread(data)
-                return None
-            thread_dict = {
-                'play_check': threading.Thread(target=dl_manager.play_check, args=(data,)),
-                'download_play': threading.Thread(target=dl_manager.download_play, args=(data,)),
-                'download_not_play': threading.Thread(target=dl_manager.download_play, args=(data, False)),
-                'download_only': threading.Thread(target=dl_manager.download_only, args=(data,)),
-                'delete_by_id': threading.Thread(target=dl_manager.delete, args=({}, data.get('_id'))),
-                'delete': threading.Thread(target=dl_manager.delete, args=(data,)),
-                'resume_or_pause': threading.Thread(target=dl_manager.resume_or_pause, args=(data,)),
-            }
-            [setattr(t, 'daemon', True) for t in thread_dict.values()]
-            if gui_cmd not in thread_dict:
-                raise ValueError('unknown gui command')
-            logger.info('http action', canonical_path, gui_cmd)
-            thread_dict[gui_cmd].start()
-            return None
-
-        if canonical_path in ('/embyToLocalPlayer', '/plexToLocalPlayer'):
-            if data.get('showTaskManager'):
-                from utils.gui import show_task_manager
-                # multiprocessing.Process would copy dl_manager and duplicate
-                # an active download task; keep this on a daemon thread.
-                threading.Thread(target=show_task_manager, daemon=True).start()
-                return None
-            data = parse_received_data_emby(data) if canonical_path == '/embyToLocalPlayer' \
-                else parse_received_data_plex(data)
-            logger.info(f"server={data['server']}/{data.get('server_version')} {data['mount_disk_mode']=}")
-            thread_dict = {
-                'play_check': threading.Thread(target=dl_manager.play_check, args=(data,)),
-                'download_play': threading.Thread(target=dl_manager.download_play, args=(data,)),
-                'download_not_play': threading.Thread(target=dl_manager.download_play, args=(data, False)),
-                'download_only': threading.Thread(target=dl_manager.download_only, args=(data,)),
-                'delete_by_id': threading.Thread(target=dl_manager.delete, args=({}, data.get('_id'))),
-                'delete': threading.Thread(target=dl_manager.delete, args=(data,)),
-                'resume_or_pause': threading.Thread(target=dl_manager.resume_or_pause, args=(data,)),
-            }
-            [setattr(t, 'daemon', True) for t in thread_dict.values()]
-            if configs.check_str_match(_str=data['netloc'], section='gui', option='except_host'):
-                _start_playback_thread(data)
-                return None
-            if configs.gui_is_enable:
-                if configs.raw.get('gui', 'enable_path'):
-                    if not configs.check_str_match(data['file_path'], 'gui', 'enable_path', log_by=False):
-                        _start_playback_thread(data)
-                        return None
-                if configs.raw.getboolean('gui', 'without_confirm', fallback=False):
-                    thread_dict['download_play'].start()
-                    return None
-                from utils.gui import show_ask_button
-                logger.info('show ask button')
-                if configs.platform != 'Darwin':
-                    threading.Thread(target=show_ask_button, args=(data,), daemon=True).start()
-                else:
-                    multiprocessing.Process(target=show_ask_button, args=(data,), daemon=True).start()
-            else:
-                _start_playback_thread(data)
+        if canonical_path == '/embyToLocalPlayer':
+            data = parse_received_data_emby(data)
+            logger.info(f"server=emby/{data.get('server_version')} {data['mount_disk_mode']=}")
+            _start_playback_thread(data)
             return None
 
         if canonical_path == '/openFolder':
@@ -398,6 +287,10 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
         except PlaybackBusyError:
             logger.info('http playback busy', path)
             self._send_error(409, 'playback_busy')
+            return
+        except PlayerConfigError:
+            logger.error('No mpv executable found. Check [exe] and [emby] player.')
+            self._send_error(422, 'mpv_not_configured')
             return
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             logger.error('http POST request rejected', path)
@@ -492,9 +385,6 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
             return
         self.send_response(404)
         self.end_headers()
-
-    def return_json(self, data):
-        self.wfile.write(json.dumps(data).encode('utf8'))
 
     def parse_get_query(self):
         parsed_path = urllib.parse.urlparse(self.path)
@@ -947,93 +837,51 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
         return start, min(end, file_size - 1)
 
 
-def start_play(data, playback_lease=None):
+def start_play(data, playback_lease=None, executable=None):
     if playback_lease is None:
         playback_lease = _acquire_playback_lease()
         if playback_lease is None:
             logger.info('http playback busy')
             return {'error': 'playback_busy'}
     try:
-        file_path = data['file_path']
-        start_sec = data['start_sec']
-        sub_file = data['sub_file']
-        media_title = data['media_title']
-        mount_disk_mode = data['mount_disk_mode']
-        eps_data_thread = ThreadWithReturnValue(target=list_episodes, args=(data,))
-        eps_data_thread.start()
-
-        # Keep the original disk-mode decision for subtitle/cache/progress logic,
-        # but make the actual player transport HTTP when CD2 supplied the URL.
+        # Keep disk-mode parsing for mapped paths, but play CD2 through HTTP.
         player_data = dict(data)
         if data.get('use_strm_cd2_url'):
             player_data['mount_disk_mode'] = False
-        cmd = get_player_cmd(media_path=data['media_path'], file_path=file_path, data=player_data)
-        player_path = cmd[0]
-        player_path_lower = player_path.lower()
-        # 播放器特殊处理
-        player_alias_dict = {'ddplay': 'dandanplay'}
-        legal_player_name = list(start_player_func_dict) + list(player_alias_dict)
-        player_name = [i for i in legal_player_name if i in player_path_lower]
-        if player_name:
-            player_name = player_name[0]
-            player_name = player_alias_dict.get(player_name, player_name)
-            if configs.check_str_match(_str=data['netloc'], section='playlist', option='enable_host', fallback=True) \
-                    and player_name in ('mpv', 'vlc', 'mpc', 'potplayer', 'iina') \
-                    or (player_name == 'dandanplay' and mount_disk_mode):
-                player_manager = PlayerManager(data=player_data, player_name=player_name, player_path=player_path)
-                player_manager.start_player(cmd=cmd, start_sec=start_sec, sub_file=sub_file, media_title=media_title,
-                                            mount_disk_mode=player_data['mount_disk_mode'], data=player_data)
-                eps_data = eps_data_thread.join()
-                player_manager.playlist_add(eps_data=eps_data)
-                player_manager.update_playlist_time_loop()
-                player_manager.update_playback_for_eps()
-                return
+        cmd = get_player_cmd(media_path=data['media_path'], file_path=data['file_path'],
+                             data=player_data, executable=executable)
+        use_playlist = configs.check_str_match(
+            _str=data['netloc'], section='playlist', option='enable_host', fallback=True)
+        if use_playlist:
+            eps_data_thread = ThreadWithReturnValue(target=list_episodes, args=(data,))
+            eps_data_thread.start()
+        manager = PlayerManager(data=player_data)
+        manager.start_player(cmd=cmd, sub_file=data['sub_file'], media_title=data['media_title'],
+                             mount_disk_mode=player_data['mount_disk_mode'], data=player_data)
+        if not manager.player_kwargs.get('mpv'):
+            return
+        if use_playlist:
+            manager.playlist_add(eps_data=eps_data_thread.join() or [data])
+            manager.update_playlist_time_loop()
+            manager.update_playback_for_eps()
+            return
 
-            player_function = start_player_func_dict[player_name]
-            stop_sec_kwargs = player_function(cmd=cmd, start_sec=start_sec, sub_file=sub_file, media_title=media_title,
-                                              mount_disk_mode=player_data['mount_disk_mode'], data=player_data)
-            if 'mpv' in stop_sec_kwargs:
-                feedback_manager = PlayerManager(data=data, player_name=player_name, player_path=player_path)
-                feedback_manager.player_kwargs = stop_sec_kwargs
-                feedback_manager.start_realtime_playing_feedback()
-            stop_sec = stop_sec_func_dict[player_name](**stop_sec_kwargs)
-            feedback_started = False
-            if 'mpv' in stop_sec_kwargs:
-                feedback_manager.stop_realtime_playing_feedback()
-                feedback_started = data.pop('_playing_feedback_started', False)
-            logger.info('stop_sec', stop_sec)
-            if stop_sec is None:
-                return
-            fallback_sent = False
-            if feedback_started:
-                data.pop('update_success', None)
-                if realtime_playing_request_sender(
-                        data=data, cur_sec=stop_sec, method='end', is_paused=False):
-                    data['update_success'] = True
-                else:
-                    # Do not let the normal short-watch/unknown-duration
-                    # branches skip the complete Playing+Stopped fallback.
-                    update_server_playback_progress(stop_sec=stop_sec, data=data)
-                    fallback_sent = True
-            total_sec = data['total_sec']
-            progress_percent = stop_sec / total_sec
-            if not fallback_sent and (total_sec != 86400 or progress_percent > 0.9):
-                update_server_playback_progress(stop_sec=stop_sec, data=data)
-            if total_sec == 86400:
-                logger.info('skip update progress, cuz miss runtime data, may need to enable playlist')
-            eps_data = eps_data_thread.join()
-            current_ep = [i for i in eps_data if i['file_path'] == data['file_path']][0]
-            current_ep['_stop_sec'] = stop_sec
-            if configs.gui_is_enable \
-                    and progress_percent * 100 > configs.raw.getfloat('gui', 'delete_at', fallback=99.9):
-                logger.info('watched, delete cache')
-                threading.Thread(target=dl_manager.delete, args=(data,), daemon=True).start()
+        manager.start_realtime_playing_feedback()
+        try:
+            stop_sec = stop_sec_mpv(**manager.player_kwargs)
+        finally:
+            manager.stop_realtime_playing_feedback()
+        if stop_sec is None:
+            return
+        total_sec = data['total_sec']
+        progress_percent = stop_sec / total_sec
+        if player_data.pop('_playing_feedback_started', False):
+            if not realtime_playing_request_sender(
+                    data=player_data, cur_sec=stop_sec, method='end', is_paused=False):
+                update_server_playback_progress(stop_sec=stop_sec, data=player_data)
+        elif total_sec != 86400 or progress_percent > 0.9:
+            update_server_playback_progress(stop_sec=stop_sec, data=player_data)
         else:
-            logger.info('run as not support player mod')
-            player = subprocess.Popen(cmd)
-            try:
-                activate_window_by_pid(player.pid)
-            finally:
-                player.wait()
+            logger.info('skip update progress: unknown runtime')
     finally:
         _release_playback_lease(playback_lease)

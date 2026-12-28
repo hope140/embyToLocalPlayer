@@ -115,6 +115,12 @@ class BetaPackageTests(unittest.TestCase):
                         assignments[target.id] = ast.literal_eval(node.value)
 
             self.assertEqual(actual, expected)
+            self.assertIn("utils/prefetch.py", actual)
+            for obsolete in ("gui", "downloader", "plex_api", "emby_api"):
+                self.assertNotIn(f"utils/{obsolete}.py", actual)
+            wheels = {Path(name).name.split("-")[0] for name in actual
+                      if name.startswith("third_party/") and name.endswith(".whl")}
+            self.assertEqual(wheels, {"grpcio", "protobuf", "typing_extensions", "websocket_client"})
             self.assertEqual(assignments["RELEASE_VERSION"], "2026.08.12.2-beta")
             self.assertEqual(assignments["RELEASE_COMMIT"], subprocess.check_output(
                 ["git", "rev-parse", "--short=12", "HEAD"],

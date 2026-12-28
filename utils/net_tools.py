@@ -9,9 +9,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Union
-
 from utils.configs import configs, MyLogger
 from utils.http_security import (ETLP_PROTOCOL_HEADER, ETLP_PROTOCOL_VERSION,
                                  bearer_header, is_local_http_server_url)
@@ -21,38 +18,6 @@ ssl_context = ssl.SSLContext() if configs.raw.getboolean('dev', 'skip_certificat
 logger = MyLogger()
 redirect_url_cache = {}
 subtitle_cache_cleaned = False
-
-
-def tg_notify(msg, silence=False):
-    base_url = configs.raw.get('tg_notify', 'base_url', fallback='https://api.telegram.org')
-    bot_token = configs.raw.get('tg_notify', 'bot_token', fallback='')
-    chat_id = configs.raw.get('tg_notify', 'chat_id', fallback='')
-    silence_time = configs.ini_str_split('tg_notify', 'silence_time', fallback='')
-    if not bot_token:
-        return
-    if not chat_id and msg == '_get_chat_id':
-        res = requests_urllib(f'{base_url}/bot{bot_token}/getUpdates', get_json=True, timeout=8)
-        print(res, f'\n_get_chat_id')
-        if result := res['result']:
-            from_id = result[0]['message']['from']['id']
-            chat_id = result[0]['message']['chat']['id']
-            if from_id == chat_id:
-                msg = f'`chat_id = {chat_id}`'
-    if not chat_id:
-        return
-    if msg == '_get_chat_id':
-        msg = f'message test success\n`chat_id = {chat_id}`\nneed to set `get_chat_id \= no`'
-    if silence_time:
-        silence_time = [range(int(start), int(end)) for (start, end) in
-                        [time_range.split('-') for time_range in silence_time]]
-        silence_time = [str(hour) for hours in silence_time for hour in hours]
-        silence = True if time.strftime('%H') in silence_time else False
-
-    if not msg:
-        return
-    requests_urllib(f'{base_url}/bot{bot_token}/sendMessage',
-                    params={'chat_id': chat_id, 'text': msg, 'disable_notification': silence,
-                            'parse_mode': 'MarkdownV2'}, decode=True, timeout=8)
 
 
 def safe_url(url):
@@ -69,7 +34,7 @@ def safe_url(url):
 
 def requests_urllib(host, params=None, _json=None, decode=False, timeout=5.0, headers=None, req_only=False,
                     http_proxy='', get_json=False, save_path='', retry=5, silence=False, res_only=False,
-                    method=None, return_http_error=False):
+                    method=None):
     _json = json.dumps(_json).encode('utf-8') if _json is not None else None
     params = urllib.parse.urlencode(params) if params else None
     host = host + '?' + params if params else host
@@ -78,8 +43,7 @@ def requests_urllib(host, params=None, _json=None, decode=False, timeout=5.0, he
     req = urllib.request.Request(host, method=method)
     http_proxy = http_proxy or configs.script_proxy
     if http_proxy and not host.startswith(('http://127.0.0.1', 'http://localhost')):
-        if 'plex.direct' not in host:
-            req.set_proxy(http_proxy, 'http')
+        req.set_proxy(http_proxy, 'http')
         if host.startswith('https'):
             req.set_proxy(http_proxy, 'https')
     req.add_header('User-Agent', 'embyToLocalPlayer/1.1')
@@ -105,8 +69,6 @@ def requests_urllib(host, params=None, _json=None, decode=False, timeout=5.0, he
             if try_times == retry:
                 raise TimeoutError(f'{try_times=} host={log_host}') from None
         except urllib.error.HTTPError as e:
-            if res_only and return_http_error and try_times == retry:
-                return e
             if e.code == 304 and res_only:
                 return e
             logger.error(f'urllib {try_times=} host={log_host}\n{str(e)[:100]}', silence=silence)
@@ -230,25 +192,6 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     return jump_url
 
 
-def multi_thread_requests(urls: Union[list, tuple, dict], **kwargs):
-    return_list = False
-
-    def dict_requests(key, url):
-        return {key: requests_urllib(host=url, **kwargs)}
-
-    if not isinstance(urls, dict):
-        return_list = True
-        urls = dict(zip(range(len(urls)), urls))
-
-    result = {}
-    with ThreadPoolExecutor(max_workers=20) as executor:
-        for future in as_completed([executor.submit(dict_requests, key, url) for (key, url) in urls.items()]):
-            result.update(future.result())
-    if return_list:
-        return [i[1] for i in sorted(result.items())]
-    return result
-
-
 def change_emby_play_position(scheme, netloc, item_id, api_key, stop_sec, play_session_id, device_id, **kwargs):
     if stop_sec > 10 * 60 * 60:
         logger.error('stop_sec error, check it')
@@ -260,14 +203,13 @@ def change_emby_play_position(scheme, netloc, item_id, api_key, stop_sec, play_s
         'X-Emby-Client': 'embyToLocalPlayer',
         'X-Emby-Device-Name': 'embyToLocalPlayer',
     }
-    if not kwargs.get('update_success'):  # 由实时回传功能标记
-        # 若省略该请求，低版本 Emby/4.8.0.64 继续观看无法新增条目，高版本 Emby 直接回传失败。
-        requests_urllib(f'{scheme}://{netloc}/emby/Sessions/Playing',
-                        params=params,
-                        _json={
-                            'ItemId': item_id,
-                            'PlaySessionId': play_session_id,
-                        })
+    # 若省略该请求，低版本 Emby/4.8.0.64 继续观看无法新增条目，高版本 Emby 直接回传失败。
+    requests_urllib(f'{scheme}://{netloc}/emby/Sessions/Playing',
+                    params=params,
+                    _json={
+                        'ItemId': item_id,
+                        'PlaySessionId': play_session_id,
+                    })
     requests_urllib(f'{scheme}://{netloc}/emby/Sessions/Playing/Stopped',
                     params=params,
                     _json={
@@ -277,60 +219,9 @@ def change_emby_play_position(scheme, netloc, item_id, api_key, stop_sec, play_s
                     })
 
 
-def change_jellyfin_play_position(scheme, netloc, item_id, stop_sec, play_session_id, headers, **kwargs):
-    if stop_sec > 10 * 60 * 60:
-        logger.error('stop_sec error, check it')
-        return
-    ticks = stop_sec * 10 ** 7
-    if not kwargs.get('update_success'):  # 由实时回传功能标记
-        # 若省略该请求，新版 Jellyfin 继续观看新增条目会跑到末端。
-        requests_urllib(f'{scheme}://{netloc}/Sessions/Playing',
-                        headers=headers,
-                        _json={
-                            'ItemId': item_id,
-                            'PlaySessionId': play_session_id,
-                        })
-    requests_urllib(f'{scheme}://{netloc}/Sessions/Playing/Stopped',
-                    headers=headers,
-                    _json={
-                        'PositionTicks': ticks,
-                        'ItemId': item_id,
-                        'PlaySessionId': play_session_id,
-                    })
-
-
-def change_plex_play_position(scheme, netloc, api_key, stop_sec, rating_key, client_id, duration, **_):
-    if stop_sec > 10 * 60 * 60:
-        logger.error('stop_sec error, check it')
-        return
-    ticks = stop_sec * 10 ** 3
-    requests_urllib(f'{scheme}://{netloc}/:/timeline',
-                    decode=True,
-                    headers={'Accept': 'application/json'},
-                    params={
-                        'ratingKey': rating_key,
-                        'state': 'stopped',
-                        # 'state': 'playing',
-                        'time': ticks,
-                        'duration': duration,
-                        'X-Plex-Client-Identifier': client_id,
-                        'X-Plex-Token': api_key,
-                    })
-    if stop_sec > 30:
-        return
-    requests_urllib(f'{scheme}://{netloc}/:/unscrobble',
-                    headers={'Accept': 'application/json'},
-                    params={
-                        'key': rating_key,
-                        'X-Plex-Client-Identifier': client_id,
-                        'X-Plex-Token': api_key,
-                        'identifier': 'com.plexapp.plugins.library',
-                    })
-
-
 def realtime_playing_request_sender(data, cur_sec, method='playing', is_paused=None) -> bool:
-    is_emby = (data['server'] == 'emby')
-    emby_str = '/emby' if is_emby else ''
+    if data.get('server') != 'emby':
+        return False
     ticks = int(cur_sec * 10 ** 7)
     url_path = {
         'start': 'Sessions/Playing',
@@ -357,7 +248,7 @@ def realtime_playing_request_sender(data, cur_sec, method='playing', is_paused=N
         _json['IsPaused'] = is_paused
     for attempt in range(2):
         try:
-            requests_urllib(f'{data["scheme"]}://{data["netloc"]}{emby_str}/{url_path}',
+            requests_urllib(f'{data["scheme"]}://{data["netloc"]}/emby/{url_path}',
                             params=params,
                             _json=_json,
                             headers=data['headers'],
@@ -368,9 +259,6 @@ def realtime_playing_request_sender(data, cur_sec, method='playing', is_paused=N
             if attempt == 0:
                 time.sleep(1)
     return False
-
-
-emby_last_dict = dict(watched=True, stop_sec=0, data={}, normal_file=True)
 
 
 def update_server_playback_progress(stop_sec, data):
@@ -390,19 +278,10 @@ def update_server_playback_progress(stop_sec, data):
     if not normal_file:
         logger.info(f'skip update progress because media is {ext}')
         return
-    if server == 'emby':
-        change_emby_play_position(stop_sec=stop_sec, **data)
-    elif server == 'jellyfin':
-        change_jellyfin_play_position(stop_sec=stop_sec, **data)
-    elif server == 'plex':
-        change_plex_play_position(stop_sec=stop_sec, **data)
+    if server != 'emby':
+        return
+    change_emby_play_position(stop_sec=stop_sec, **data)
     logger.info(f'update progress: {data["basename"]} {stop_sec=}')
-
-
-def save_sub_file(url, name='tmp_sub.srt'):
-    srt = os.path.join(configs.cwd, '.tmp', name)
-    requests_urllib(url, save_path=srt)
-    return srt
 
 
 def _subtitle_cache_hash(file_path):

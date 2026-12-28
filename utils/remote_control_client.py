@@ -1,4 +1,4 @@
-"""Optional Emby remote-control client for one mpv/IINA playback instance.
+"""Optional Emby remote-control client for one mpv playback instance.
 
 The client is deliberately self-contained.  It polls the active mpv JSON IPC
 handle for playback state, reports that state through :mod:`emby_session_api`,

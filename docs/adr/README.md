@@ -4,6 +4,12 @@
 实现细节、一次性排错和已验证小经验写入代码注释、测试或
 [`lessons-learned.md`](../lessons-learned.md)，不要创建 ADR。
 
+## 决策索引
+
+- [001 发布频道](001-release-channel-separation.md)
+- [002 更新源优先级](002-gitcode-primary-release-source.md)
+- [003 Emby 与 mpv 的播放链路](003-emby-mpv-playback.md)
+
 ## 何时创建
 
 当决定改变公共接口、配置/数据格式、并发模型、远程控制身份、HTTP 安全边界、

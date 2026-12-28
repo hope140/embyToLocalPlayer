@@ -1,6 +1,5 @@
 import datetime
 import os
-import pathlib
 import platform
 import queue
 import re
@@ -146,21 +145,8 @@ class Configs:
             f'-{self.platform}.ini', '.ini', '_config.ini') if ext]
         self.path = [i for i in self.path if os.path.exists(i)][0]
         self.raw: ConfigParser = self.update()
-        self.fullscreen = self.raw.getboolean('emby', 'fullscreen', fallback=True)
-        self.speed_limit = self.raw.getfloat('gui', 'speed_limit', fallback=0)
         self.log_level = self.raw.get('dev', 'log_level', fallback='INFO')
         self.log_level = LOG_LEVELS.get(self.log_level.upper(), LOG_LEVELS['INFO'])
-        self.disable_audio = self.raw.getboolean('dev', 'disable_audio', fallback=False)  # test in vm
-        self.gui_is_enable = self.raw.getboolean('gui', 'enable', fallback=False)
-        self.cache_path = self.raw.get('gui', 'cache_path', fallback=None)
-        self.cache_db = self._get_cache_db()
-        self.sys_proxy = self._get_sys_proxy()
-        self.dl_proxy = self._get_proxy('download')
-        self.script_proxy = self._get_proxy('script')
-        self.player_proxy = self._get_proxy('player')
-        if self.log_level < 20:
-            print('dl_proxy:', self.dl_proxy)
-            print('cache_db:', self.cache_db)
 
     def print_version(self):
         from utils.tools import show_version_info
@@ -177,11 +163,6 @@ class Configs:
         MyLogger.log(f'ETLP release={release} commit={commit} channel={channel}')
         MyLogger.log(f'{platform.platform(True)} Python-{platform.python_version()} PyScript-{show_version_info()}')
 
-    def _get_cache_db(self):
-        _cache_db = os.path.join(self.cache_path, '.embyToLocalPlayer.json') if self.cache_path else None
-        _dev_cache_db = os.path.join(self.cwd, 'z_cache.json')
-        return _dev_cache_db if os.path.exists(_dev_cache_db) else _cache_db
-
     def _get_sys_proxy(self):
         if not self.raw.getboolean('dev', 'use_system_proxy', fallback=True):
             return
@@ -197,8 +178,7 @@ class Configs:
     def _get_proxy(self, for_what):
         if self.sys_proxy:
             return self.sys_proxy
-        p_map = dict(download=['gui', 'http_poxy', ''],
-                     script=['dev', 'script_proxy', ''],
+        p_map = dict(script=['dev', 'script_proxy', ''],
                      player=['dev', 'player_proxy', ''])
         *args, fallback = p_map[for_what]
         proxy = self.raw.get(*args, fallback=fallback)
@@ -215,9 +195,7 @@ class Configs:
         self.fullscreen = self.raw.getboolean('emby', 'fullscreen', fallback=True)
         self.debug_mode = self.raw.getboolean('dev', 'debug', fallback=False)
         self.disable_audio = self.raw.getboolean('dev', 'disable_audio', fallback=False)  # test in vm
-        self.gui_is_enable = self.raw.getboolean('gui', 'enable', fallback=False)
         self.sys_proxy = self._get_sys_proxy()
-        self.dl_proxy = self._get_proxy('download')
         self.script_proxy = self._get_proxy('script')
         self.player_proxy = self._get_proxy('player')
         return config
@@ -236,34 +214,8 @@ class Configs:
             return res
         return ini
 
-    def _pot_version_is_too_high(self, player_path=''):
-        player = self.raw['emby']['player']
-        exe = self.raw['exe'].get(player, fallback='')
-        if player_path:
-            exe = player_path
-        if 'potplayer' not in exe.lower():
-            return
-
-        exe = pathlib.Path(exe)
-        pot_history = exe.parent / 'History' / 'English.txt'
-        if not pot_history.exists():
-            return
-        with open(pot_history, 'r', encoding='utf-8') as f:
-            for _ in range(50):
-                line = f.readline()
-                if not line:
-                    break
-                if line.strip().startswith('[') and line.strip().endswith(']'):
-                    version = line.strip()[1:-1]
-                    if version.isdigit() and int(version) > 240618:
-                        return version
-
-    def media_title_translate(self, media_title=None, get_trans=False, log=True, player_path=''):
+    def media_title_translate(self, media_title=None, get_trans=False, log=True):
         map_pair = self.raw.get('dev', 'media_title_translate', fallback='')
-        if not map_pair:
-            if pot_ver := self._pot_version_is_too_high(player_path=player_path):
-                map_pair = """'，＇，"，＂， ，-"""
-                log and MyLogger.log(f'{pot_ver=}, gather than 240618, trans title to fix error')
         if not map_pair:
             if get_trans:
                 return
@@ -329,39 +281,6 @@ class Configs:
             _str = _str.replace(replace_pair[0], replace_pair[1])
         return _str
 
-    def get_server_api_by_ini(self, specify='', use_thin_api=True, get_dict=True, specify_host=''):
-        server_list = self.ini_str_split('dev', 'server_data_group', split_by=';', re_split_by=',')
-        api_dict = {}
-        for server in server_list:
-            server_name, host, api_key, user_id = server
-            if specify and specify != server_name:
-                continue
-            if specify_host and specify_host not in host:
-                continue
-            if use_thin_api:
-                from utils.emby_api_thin import EmbyApiThin
-                api = EmbyApiThin(data=None, host=host, api_key=api_key, user_id=user_id)
-            else:
-                from utils.emby_api import EmbyApi
-                api = EmbyApi(host=host, api_key=api_key, user_id=user_id,
-                              http_proxy=self.script_proxy,
-                              cert_verify=(
-                                  not self.raw.getboolean('dev', 'skip_certificate_verify', fallback=False)), )
-            api_dict[server_name] = api
-            if specify or specify_host:
-                return api
-        if get_dict:
-            return api_dict
-
-    def set_player_path_by_mpv_embed_(self):
-        ini_mpv = configs.raw.get('exe', 'mpv_embed', fallback='')
-        embed_mpv = os.path.join(self.cwd, 'mpv_embed', 'mpv.exe')
-        if not os.path.exists(embed_mpv) or ini_mpv == embed_mpv:
-            return
-        self.overwrite_value_to_ini('exe', 'mpv_embed', embed_mpv)
-        self.overwrite_value_to_ini('emby', 'player', 'mpv_embed')
-        MyLogger.log(f'use mpv_embed and overwrite ini because mpv_embed folder exists\n{embed_mpv}')
-
     def overwrite_value_to_ini(self, section, option, value, new_comment='', delete_only=False):
         with open(self.path, encoding='utf-8') as f:
             liens = list(f.readlines())
@@ -419,7 +338,6 @@ class Configs:
         MyLogger.log(f'backup ini to {new}')
 
     def necessary_setting_when_server_start(self):
-        self.set_player_path_by_mpv_embed_()
         is_new_subtitle_priority = False
         sub_priority = '中英特效, 双语特效, 简中特效, 简体特效, 特效, 中上, 中英, 双语, 简, simp, 中, chi, ass, srt, sup, und, ('
         sub_p_comment = '''字幕未选中时，尝试按顺序规则加载外挂字幕，规则间逗号隔开。

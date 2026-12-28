@@ -6,10 +6,10 @@
 
 ## 1. 先解析请求，再创建播放线程
 
-- 现象：把原始 Emby/Plex payload 直接交给后台线程时，`start_play()` 可能在异步
+- 现象：把原始 Emby payload 直接交给后台线程时，`start_play()` 可能在异步
   路径中才因缺失 `file_path` 抛出 `KeyError`。
 - 结论：HTTP handler 必须先完成协议校验和数据解析，再将解析后的对象传给播放线程。
-- 验证：`tests/test_http_server_security.py::test_emby_and_plex_threads_use_parsed_payload`。
+- 验证：`tests/test_http_server_security.py::test_emby_thread_uses_parsed_payload`。
 
 ## 2. 控制命令必须绑定当前播放身份
 
@@ -31,7 +31,7 @@
 ## 4. 本地 HTTP 接口保持窄边界
 
 - 结论：默认回环监听；非回环需要至少 32 字符 token；POST 使用精确路由和
-  `X-ETLP-Protocol: 1`；请求体有 1 MiB 上限；稀疏文件限制在 cache 目录内；
+  `X-ETLP-Protocol: 1`；请求体有 1 MiB 上限。超出时脚本精简列表数据并保留条目顺序及所选媒体源，
   普通日志省略查询串、token 和敏感路径。
 - 验证：`utils/http_server.py`、`utils/http_security.py` 和
   `tests/test_http_server_security.py`。
@@ -75,7 +75,7 @@
 
 ## 8. 自动化验证不等于真实客户端验收
 
-- 结论：静态检查、单元测试、实际 beta/stable ZIP smoke test 和 Emby/mpv/IINA 客户端验收
+- 结论：静态检查、单元测试、实际 beta/stable ZIP smoke test 和 Emby/mpv 客户端验收
   是不同证据层级。涉及播放、字幕、CloudDrive2、控制台操作或客户端显示时，不能
   用前一层结果替代后一层。
 - 验证：当前测试覆盖各模块边界；README/FUNCTIONS.md 定义了实际播放器和服务端
@@ -96,18 +96,10 @@
 
 ## 10. ETLP 启动和播放状态使用单实例约束
 
-- 现象：多个 ETLP 进程或重复播放请求会让共享的 `prefetch_data`、播放器进程和
-  `PlaySessionId` 回传相互交错，服务端可能短时间保留旧会话。
-- 当前实现：`embyToLocalPlayer.py` 在导入 bootstrap、配置、下载器和 HTTP 模块之前取得 `InstanceLock`；锁文件残留不作为
-  活动状态判断。`start_play()` 和 HTTP 播放分派使用 playback lease，同一时刻只接纳
-  一个活动播放器；第二个请求返回 HTTP 409 和 `playback_busy`。直接 `Popen` 播放器
-  的 lease 保持到进程退出。`players.py` 中的 `--one-instance` 仍是 VLC 启动参数，
-  不能作为 mpv 的实现依据。
-- 约束：启动阶段不按进程名清理外部播放器，未知端口占用者不得被终止；播放 lease
-  必须在正常退出、启动失败和异常路径释放。
-- 验证：`utils/instance_lock.py`、`utils/http_server.py`、`tests/test_instance_lock.py`、
-  `tests/test_http_server_security.py` 和 `tests/test_process_cleanup.py`；覆盖跨进程
-  锁竞争、重复播放、直接进程等待、异常释放和端口冲突不清理。真实入口子进程还覆盖 GUI 自动恢复、锁失败时禁止业务导入，以及同一临时端口关闭后再次启动。
+- `InstanceLock` 在配置、依赖和 HTTP 初始化前取得。实例锁文件残留不代表程序仍在运行。播放占用只允许一个活动播放器，重复播放返回 HTTP 409 和 `playback_busy`。
+- IPC 连接失败时等待本次启动的 mpv 进程退出。启动时不按名字清理外部进程，端口冲突也不能终止未知进程。
+- Windows 上实测 mpv 在列表播完后仍可能保持 `idle-active`。为托管播放传入 `--idle=once` 后，播完自动退出并释放占用，ETLP 能正常上报最后一集。
+- `tests/test_instance_lock.py`、`tests/test_http_server_security.py` 和 `tests/test_process_cleanup.py` 验证锁竞争、重复播放、进程等待、异常释放及退出重启。`tests/test_players.py` 验证启动参数和 IPC 失败降级。
 
 ## 11. CD2 网关 nonce 的续连绑定要兼容本机播放器
 
@@ -133,24 +125,17 @@
   错配。CD2 地址是传输路径，不能作为章节内容的来源。
 - 起播时保存真正传给 mpv 的路径。播放列表为当前集生成的新 CD2 nonce 不等于
   已在播放的地址；后来获取的同一 ItemId 章节还要登记到原起播路径，并立即尝试
-  补入，兼容已经错过加载事件和 GUI 缓存路径的情况。
+  补入，覆盖已经错过加载事件或挂载路径变化的情况。
+- 首集可能在 IPC 连接前就已起播。片头位置由脚本明确提供时，首集按连接耗时判断是否仍在起播阶段，后续切集沿用一秒窗口。已有续播进度、章节或进度明显超前时不跳转。真实 mpv 配合模拟 Emby 已复测首集和连续播放。
 - 验证：`tests/test_chapters.py` 的正规化、片头和条目身份测试，以及
   `tests/test_players.py` 的章节切换、原生章节保留和路径变化测试。真实 Emby/CD2
   客户端效果仍须按本文件第 8 条单独验收。
 
-## 13. 不落盘 HTTP 预取不能复用持久缓存任务
+## 13. HTTP 首尾预取只在当前播放期间运行
 
-- 现象：下一集预取和继续观看预取只传 `save_path=NUL` 或 `/dev/null`，但
-  `Downloader` 仍用缺失的 `cache_path` 拼接任务 JSON 路径，初始化会抛 TypeError。
-  空设备目的路径不等于关闭任务状态、文件锁和稀疏文件操作。
-- 结论：不落盘预取使用独立的只读 HTTP 请求，已知大小计算首尾 Range，未知大小
-  用有限尝试的 HEAD 获取；不创建缓存、任务文件或锁。成功、短读、非法响应和异常
-  都关闭已有响应，失败只跳过预取，不阻断播放。
-- Range 约束：验证 206 的 Content-Range 与请求一致；服务器返回 200 时仅允许
-  有限读取从零开始的前缀，非零起点必须跳过，不能把文件开头当成尾部预取成功。
-- 验证：`tests/test_discard_prefetch.py` 覆盖两处调用、准确范围、HEAD、错误范围、
-  短读、忽略 Range、关闭响应及禁止文件/任务操作。持久缓存 Downloader 的写入
-  校验不属于这项修复，不能由只读预取测试推断其断点续传已可靠。
+- `utils/prefetch.py` 只读取指定字节，未知大小先尝试 HEAD。206 必须带精确的 Content-Range。响应为 200 时只允许有限读取从零开始的前缀，不能把文件开头当成尾部。
+- 预取进度、已预取条目和退出事件归属当前播放，重播同一标题时不能复用上一轮状态。预取失败不能阻断正常播放。
+- `tests/test_discard_prefetch.py` 覆盖读数、短读、超时、错误范围、响应关闭、重复进度及播放结束。
 
 ## 14. 新增配置分区也必须标记存在差异
 
@@ -161,20 +146,11 @@
 - 验证：`tests/test_update_config_diff.py` 覆盖仅新增分区、新分区与已有变化同时出现、
   已有键变化、不输出未改项和相同输入。
 
-## 15. 持久缓存 Range 响应必须在写入前验证
+## 15. 实时会话的停止事件要区分成功、失败与重播
 
-- 现象：旧的 `Downloader.range_download()` 在确认 HTTP 状态和范围前就打开缓存，
-  服务器忽略 Range 返回 `200` 时，会把完整响应写入非零偏移；错误随后才暴露，原有缓存
-  已经被破坏。首段请求也可能在错误响应确认前删除旧缓存。
-- 结论：持久下载使用半开区间 `[start, end)`，请求前先检查任务锁、只读状态和取消状态，
-  服务器响应必须是 `206`，`Content-Range`、总大小、可用 `Content-Length` 和
-  `Content-Encoding` 必须与请求一致，随后才允许创建/替换缓存。短读从下一个未写字节
-  继续，`401/403/416` 或无效范围停止，网络错误和 `5xx` 只在有限次数内重试；所有响应
-  都必须关闭。
-- 验证：`tests/test_downloader_range.py` 的错误响应、首段保护、短读续传、最后字节、锁和
-  小文件预热测试，以及本地 HTTP 服务的 `200`、错误范围、`403`、有效 `206` 和短读场景。
-
-- 调用方约束：`download_play()` 只有首尾预热均成功且文件存在时才切换缓存路径；失败只分派一次原媒体地址。`resume_or_pause()` 也消费失败结果并保留任务，不能紧接另一轮完整下载抵消有限重试。`tests/test_downloader_range.py` 以真实下载器方法验证 403、错误范围、短读耗尽、成功、只读、暂停、取消和旧缓存续播。
+- 普通实时回传已经成功发出 `Stopped` 时，本次播放不再补发带回退秒数的停止事件。切集结束的条目也不在播放器退出时重复结算。重播同一集会清除已结束标记。
+- 停止上报失败时仍尝试普通的 `Playing` 和 `Stopped`，包括短时间观看和时长未知的场景。独立远控会话有自己的身份与关闭流程。
+- `tests/test_player_manager_progress.py` 与 `tests/test_http_server_security.py` 分别验证连播及单集路径。
 
 ## 16. 用户脚本日志和动态页面文本要使用安全快照
 
@@ -221,10 +197,15 @@
 
 ## 19. 多版本展开必须保护列表身份
 
-- Emby 请求保留 `Chapters` 并增加 `AlternateMediaSources`，按响应实际缺失条目补全，不以 `CanDelete` 推断管理员身份。显式条目优先，输入不被原地改写，Jellyfin 不进行该展开。
-- 当前源按精确媒体源 ID 固定；同季同集候选按键过滤，不能假设选中版本位于连续分组首位。显式播放列表保留选定条目和数量，不能把一次选择展开成多个版本。
-- 下游仍使用 basename/标题匹配起播项。无法构造可区分提示的替代源应安全退回当前单项流播放，不能返回同 Path 的歧义候选。各项网络回退后的重定向按该项实际播放模式处理。
+- Emby 请求保留 `Chapters` 并增加 `AlternateMediaSources`，按响应实际缺失条目补全，不以 `CanDelete` 推断管理员身份。显式条目优先，输入不被原地改写。
+- 当前源按精确媒体源 ID 固定；同季同集候选按键过滤，不能假设选中版本位于连续分组首位。显式播放列表在所选窗口内保持条目顺序和数量，不能把一次选择展开成多个版本。
+- mpv 先按媒体源匹配起播项。同名文件的标题在队列内消歧。无法构造可区分提示的替代源应安全退回当前单项流播放，不能返回同 Path 的歧义候选。各项网络回退后的重定向按该项实际播放模式处理。
 - 验证：`tests/test_emby_multi_version.py` 的首播、连续播放、章节、缺字段、显式列表与回退场景。
+
+## 20. 长队列前插期间不能按最终位置推断已播放项目
+
+- 从长列表中部续播时，mpv 最初的位置 0 指向起播项。前面的集数插入后，同一个位置可能代表未看过的另一集。应等队列变更完成后才记录位置，之前只按标题采样。
+- 250 项队列从第 201 项第 21 秒续播的回环实测曾给第 200 项误报进度。修复后只收到 201、202 两组播放记录。见 `tests/test_players.py` 和 `tests/test_player_manager_progress.py`。
 
 ## 不应直接沉淀的内容
 
