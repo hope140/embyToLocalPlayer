@@ -2,7 +2,7 @@
 
 在 Emby 网页点播放，ETLP 会在这台电脑上打开 mpv 或 mpv.net。你可以从上次的位置继续看，连续播放剧集，也可以在 Emby 控制台暂停、定位和停止播放。
 
-**当前测试版为 [2026.12.28-beta](docs/2026-12-28-beta-release.md)**，配套浏览器脚本为 `2026.12.28`。这一版修复了长列表中途起播、同名视频切集、重复回传和列表播完后播放器仍被占用的问题。
+**当前测试版为 [2026.12.28.1-beta](docs/2026-12-28.1-beta-release.md)**，新增 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether) 实时同步。服务端和两端都支持时，两人加入同一房间并打开同一视频，就能互相暂停、继续和拖动进度，主控可以切集。已安装 `2026.12.28` 版 beta 浏览器脚本的用户只需更新程序并刷新 Emby。
 
 [安装](#install) · [升级](#upgrade) · [配置](#configuration) · [常见问题](#faq) · [更新日志](docs/CHANGELOG.md) · [维护文档](docs/README.md)
 
@@ -10,12 +10,12 @@
 
 | 频道 | Windows 程序 | 浏览器脚本 |
 | --- | --- | --- |
-| **beta** · 2026.12.28-beta | [GitCode 下载 ZIP](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.28-beta/attach_files/etlp-remote-control-beta.zip/download) · [校验文件](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.28-beta/attach_files/etlp-remote-control-beta.zip.sha256/download) · [GitHub 备用](https://github.com/hope140/embyToLocalPlayer/releases/tag/2026.12.28-beta) | [安装 beta 脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js) |
+| **beta** · 2026.12.28.1-beta | [GitCode 下载 ZIP](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.28.1-beta/attach_files/etlp-remote-control-beta.zip/download) · [校验文件](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.28.1-beta/attach_files/etlp-remote-control-beta.zip.sha256/download) · [GitHub 备用](https://github.com/hope140/embyToLocalPlayer/releases/tag/2026.12.28.1-beta) | [安装 beta 脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js) |
 | stable · 2026.09.11 | [GitCode 发布页](https://gitcode.com/h0pe14o/embyToLocalPlayer/releases/tag/2026.09.11) · [GitHub 发布页](https://github.com/hope140/embyToLocalPlayer/releases/tag/2026.09.11) | [安装 stable 脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/stable/user_script/embyToLocalPlayer.user.js) |
 
 程序和脚本选同一行，浏览器里只启用一份。测试版下载 `etlp-remote-control-beta.zip`，稳定版下载 `etlp-remote-control-stable.zip`。两者都自带 Windows Python 运行时，播放器需另行准备。页面上的源码压缩包适合[从源码运行](#source)。
 
-> 从旧版升级前请确认使用范围。当前 beta 支持 Emby 与 mpv 系列。依赖 Jellyfin、Plex、其他播放器、下载管理或 Telegram 通知时，请先保留可用的旧版目录和对应脚本。参见[上一测试版](docs/2026-12-12.1-beta-release.md)。
+> 从旧版升级前请确认使用范围。当前 beta 支持 Emby 与 mpv 系列。依赖 Jellyfin、Plex、其他播放器、下载管理或 Telegram 通知时，请先保留可用的旧版目录和对应脚本。参见[2026.12.12.1-beta](docs/2026-12-12.1-beta-release.md)。
 
 <a id="install"></a>
 
@@ -51,7 +51,7 @@ player = mpv
 
 ## 配置
 
-[仓库默认模板](embyToLocalPlayer_config.ini)使用系统能找到的 mpv，默认允许所有服务器连播，开启远控和进度回传。盘符、云端映射和版本偏好按需填写。**已发布的 `2026.12.28-beta` ZIP 仍带发布时的示例路径**，使用该包时请检查实际路径。已有安装继续读取原配置。
+[仓库默认模板](embyToLocalPlayer_config.ini)使用系统能找到的 mpv，默认允许所有服务器连播，开启远控和进度回传。盘符、云端映射和版本偏好按需填写。`2026.12.28.1-beta` 随包提供此模板。从上一版升级时继续使用原配置，请核对旧的示例路径和版本偏好。
 
 | 想做什么 | 从哪里设置 |
 | --- | --- |
@@ -71,6 +71,7 @@ player = mpv
 | 提示已有播放，或收到 `409` | 先结束上一个播放器会话。菜单 `7` 只关闭 ETLP 服务，已打开的播放器窗口需要单独关闭。 |
 | 大列表提示 `413` | 从单集详情页起播。脚本会先精简过大的列表数据，本地服务的请求体上限为 1 MiB。 |
 | 网络播放正常，读盘失败 | 检查路径前缀、对应键名和挂载状态。菜单 `4` 可帮助推导映射。 |
+| 两人播放时没有同步 | 确认已开启 `[remote_control] enable = yes`，服务端启用了支持实时同步的 EmbyWatchTogether，两端都已加入同一房间并打开同一视频。 |
 | 能播放但控制台没有按钮 | 检查 `[remote_control] enable`、mpv IPC、WebSocket 连接和 Emby 会话识别。成功起播不代表远控已连通。 |
 
 反馈问题时请提供程序版本、脚本版本、播放模式和复现步骤。日志或截图请先遮盖令牌、Cookie、完整媒体地址和私人路径。
