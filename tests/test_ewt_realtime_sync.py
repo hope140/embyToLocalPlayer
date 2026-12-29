@@ -807,6 +807,122 @@ class EwtRealtimeSyncTests(unittest.TestCase):
             }))
         self.assertEqual(self.sent, [])
 
+    def test_concurrent_local_event_dispatch_cannot_send_older_seek_after_newer_seek(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 5},
+        })
+        self.mpv.position = 20.0
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+
+        t1_committed = threading.Event()
+        release_t1 = threading.Event()
+        orig_dispatch = self.client._dispatch_local_snapshot_side_effects
+
+        def delayed_dispatch(result):
+            if result and result[3] and result[3]['positionMs'] == 70000:
+                t1_committed.set()
+                release_t1.wait(2.0)
+            return orig_dispatch(result)
+
+        self.client._dispatch_local_snapshot_side_effects = delayed_dispatch
+
+        snap_70 = dict(self.mpv.snapshot(), position_sec=70.0)
+        snap_102 = dict(self.mpv.snapshot(), position_sec=102.0)
+        t1 = threading.Thread(target=self.client.on_local_snapshot, args=(snap_70, self.now_mono + 0.2))
+        t1.start()
+        self.assertTrue(t1_committed.wait(2.0))
+
+        # Second drag (102s) commits and dispatches while first drag (70s) is paused before send.
+        self.mpv.position = 102.0
+        self.assertTrue(self.client.on_local_snapshot(snap_102, now=self.now_mono + 0.4))
+
+        release_t1.set()
+        t1.join(timeout=2.0)
+        self.assertFalse(t1.is_alive())
+
+        event_positions = [
+            json.loads(f['Data'])['positionMs']
+            for f in self.sent if f['MessageType'] == MSG_EVENT
+        ]
+        # Stale 70s event was superseded by 102s and dropped; never sent after 102s.
+        self.assertEqual(event_positions, [102000])
+        self.assertAlmostEqual(self.client._last_snapshot_pos, 102.0, delta=0.05)
+
+    def test_drift_hard_seek_aborts_if_local_seek_happens_during_speed_reset(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 1},
+        })
+        # Gradual drift + speed adjusted, then >2s drift triggers hard seek path
+        self.mpv.position = 20.0
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.client._speed_adjusted = True
+        self.mpv.speed = 0.96
+        for _ in range(25):
+            self.now_mono += 0.2
+            self.now_utc_ms += 200
+            self.mpv.position += 0.1
+            self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        def drag_during_speed_reset(player, speed):
+            player.speed = float(speed)
+            # User drags to 102s right while drift hard-seek is resetting playback speed.
+            self.now_mono += 0.1
+            player.position = 102.0
+            self.client.on_local_snapshot(player.snapshot())
+            return True
+
+        with mock.patch('utils.ewt_realtime_sync.mpv_set_speed', side_effect=drag_during_speed_reset):
+            self.client.handle_message(MSG_PONG, {
+                'Seq': 3, 'RoomId': 'r', 'Mode': 'realtime',
+                'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+                'ClientSentUtcMs': self.now_utc_ms,
+                'State': {
+                    'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 1,
+                    'PositionMs': 15000, 'IsPaused': False, 'PlaybackRate': 1.0,
+                    'ServerUtcMs': self.now_utc_ms,
+                },
+            })
+
+        # Old drift seek to 15s MUST NOT overwrite user's 102s drag!
+        self.assertAlmostEqual(self.mpv.position, 102.0, delta=0.05)
+        self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
+        self.assertAlmostEqual(self.client._last_snapshot_pos, 102.0, delta=0.05)
+
+    def test_remote_state_does_not_pause_next_episode_if_switch_happens_during_seek(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 5},
+        })
+        self.mpv.media_title = 'ep1.mkv'
+        self.mpv.position = 1400.0
+        self.mpv.paused = False
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        def seek_triggers_episode_switch(player, position, *, exact):
+            player.media_title = 'ep2.mkv'
+            player.position = 0.2
+            player.paused = False
+            return True
+
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', side_effect=seek_triggers_episode_switch), \
+                mock.patch('utils.ewt_realtime_sync.mpv_set_pause') as pause_mock:
+            self.assertFalse(self.client.handle_message(MSG_STATE, {
+                'Revision': 6, 'EventId': 'ep1-seek-and-pause', 'Action': 'pause',
+                'ItemId': 'item-100', 'PositionMs': 10000, 'IsPaused': True,
+                'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            }))
+            pause_mock.assert_not_called()
+
+        self.assertFalse(self.mpv.paused)
+        self.assertEqual(self.sent, [])
+
 
 if __name__ == '__main__':
     unittest.main()

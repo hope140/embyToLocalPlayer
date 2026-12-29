@@ -132,6 +132,8 @@ class EwtRealtimeSyncClient:
         self._echo_suppress_sec = max(0.2, float(echo_suppress_sec))
 
         self._lock = threading.RLock()
+        self._send_lock = threading.RLock()
+        self._player_lock = threading.RLock()
         self._generation = None
         self._retired = False
         self._last_pong_seq = 0
@@ -516,33 +518,57 @@ class EwtRealtimeSyncClient:
                     'clientSentUtcMs': self._utc_ms_clock(),
                 }
 
-        return (reset_speed_for_pause_or_buf, buffer_payload, event_payload)
+        return (self._snapshot_seq, reset_speed_for_pause_or_buf, buffer_payload, event_payload)
 
     def _dispatch_local_snapshot_side_effects(self, result):
         if not result:
             return False
-        reset_speed_for_pause_or_buf, buffer_payload, event_payload = result
+        commit_seq, reset_speed_for_pause_or_buf, buffer_payload, event_payload = result
         if reset_speed_for_pause_or_buf:
-            self._reset_player_speed()
+            with self._player_lock:
+                with self._lock:
+                    should_reset = (
+                        not self._retired
+                        and self._snapshot_seq == commit_seq
+                        and self._speed_adjusted
+                    )
+                if should_reset:
+                    self._reset_player_speed()
 
         sent_any = False
-        if buffer_payload is not None:
-            if self._send_v1(MSG_BUFFER, buffer_payload):
-                sent_any = True
-                logger.info(f'ewt-realtime buffer sent state={buffer_payload["state"]}')
-
-        if event_payload is not None:
-            if self._send_v1(MSG_EVENT, event_payload):
-                sent_any = True
-                logger.info(
-                    f'ewt-realtime event sent action={event_payload["action"]} '
-                    f'pos_ms={event_payload["positionMs"]} paused={str(event_payload["isPaused"]).lower()}'
-                )
-            else:
+        with self._send_lock:
+            if buffer_payload is not None:
                 with self._lock:
-                    if self._pending_local_event_id == event_payload['eventId']:
-                        self._pending_local_event_id = None
-                        self._local_action_guard_until = 0.0
+                    buf_still_valid = (
+                        not self._retired
+                        and self._mode == 'realtime'
+                        and self._last_snapshot_buffering == (buffer_payload['state'] == 'buffering')
+                        and (not self.item_id or buffer_payload['itemId'].casefold() == self.item_id.casefold())
+                    )
+                if buf_still_valid and self._send_v1(MSG_BUFFER, buffer_payload):
+                    sent_any = True
+                    logger.info(f'ewt-realtime buffer sent state={buffer_payload["state"]}')
+
+            if event_payload is not None:
+                with self._lock:
+                    event_still_latest = (
+                        not self._retired
+                        and self._mode == 'realtime'
+                        and self._pending_local_event_id == event_payload['eventId']
+                        and (not self.item_id or event_payload['itemId'].casefold() == self.item_id.casefold())
+                    )
+                if event_still_latest:
+                    if self._send_v1(MSG_EVENT, event_payload):
+                        sent_any = True
+                        logger.info(
+                            f'ewt-realtime event sent action={event_payload["action"]} '
+                            f'pos_ms={event_payload["positionMs"]} paused={str(event_payload["isPaused"]).lower()}'
+                        )
+                    else:
+                        with self._lock:
+                            if self._pending_local_event_id == event_payload['eventId']:
+                                self._pending_local_event_id = None
+                                self._local_action_guard_until = 0.0
         return sent_any
 
     def on_local_snapshot(self, snapshot, now=None):
@@ -695,6 +721,20 @@ class EwtRealtimeSyncClient:
             return False
         return True
 
+    def _verify_current_media_for_player_op(self, *, item_id='', generation=None):
+        with self._lock:
+            if (self._retired
+                    or (generation is not None and self._generation != generation)
+                    or (item_id and self.item_id and item_id.casefold() != self.item_id.casefold())):
+                return None
+        try:
+            snap = self._get_snapshot()
+        except Exception:
+            snap = None
+        if not isinstance(snap, dict) or not self._is_current_media_snapshot(snap):
+            return None
+        return snap
+
     def _reconcile_drift_from_state(self, state, sent_utc_ms=None):
         """Converge small playback drift smoothly via mpv speed, or hard seek if >2s."""
 
@@ -793,19 +833,44 @@ class EwtRealtimeSyncClient:
 
         if action == 'none':
             if self._speed_adjusted:
-                self._reset_player_speed()
+                with self._player_lock:
+                    with self._lock:
+                        still_valid = (
+                            self._snapshot_seq == sample_seq
+                            and not self._pending_local_event_id
+                            and not self._applying_state
+                            and self._mode == 'realtime'
+                            and self._speed_adjusted
+                        )
+                    if still_valid:
+                        self._reset_player_speed()
             return False
 
         if action == 'speed':
-            with self._lock:
-                if (self._snapshot_seq != sample_seq or self._pending_local_event_id
-                        or self._applying_state or self._mode != 'realtime'):
+            with self._player_lock:
+                fresh_snap = self._verify_current_media_for_player_op()
+                if fresh_snap is None or fresh_snap.get('is_paused') or fresh_snap.get('is_buffering'):
                     return False
-            if abs(self._last_playback_rate - target_speed) >= 0.005:
+                with self._lock:
+                    if (self._snapshot_seq != sample_seq or self._pending_local_event_id
+                            or self._applying_state or self._mode != 'realtime'
+                            or now_mono < self._suppress_until):
+                        return False
+                    if abs(self._last_playback_rate - target_speed) < 0.005:
+                        return False
                 if mpv_set_speed(self._player, target_speed):
+                    revert_speed = False
                     with self._lock:
-                        self._last_playback_rate = target_speed
-                        self._speed_adjusted = True
+                        if (self._snapshot_seq != sample_seq or self._pending_local_event_id
+                                or self._applying_state or self._mode != 'realtime'
+                                or self._last_snapshot_paused or self._last_snapshot_buffering):
+                            revert_speed = True
+                        else:
+                            self._last_playback_rate = target_speed
+                            self._speed_adjusted = True
+                    if revert_speed:
+                        self._reset_player_speed()
+                        return False
                     logger.info(
                         f'ewt-realtime drift speed={target_speed:.3f} drift_ms={int(round(drift_ms))}'
                     )
@@ -813,23 +878,72 @@ class EwtRealtimeSyncClient:
             return False
 
         # Large drift > 2000ms -> bounded single seek with 5s cooldown
-        with self._lock:
-            if (self._snapshot_seq != sample_seq or self._pending_local_event_id
-                    or self._applying_state or self._mode != 'realtime'
-                    or now_mono < self._suppress_until):
+        unreported_after_reset = None
+        with self._player_lock:
+            if self._speed_adjusted:
+                with self._lock:
+                    if (self._snapshot_seq != sample_seq or self._pending_local_event_id
+                            or self._applying_state or self._mode != 'realtime'
+                            or now_mono < self._suppress_until):
+                        return False
+                self._reset_player_speed()
+
+            fresh_snap = self._verify_current_media_for_player_op()
+            if fresh_snap is None or fresh_snap.get('is_paused') or fresh_snap.get('is_buffering'):
                 return False
-            if now_mono - self._last_drift_seek_at < DRIFT_HARD_SEEK_COOLDOWN_SEC:
+            fresh_pos = fresh_snap.get('position_sec')
+            if fresh_pos is None:
                 return False
-            self._last_drift_seek_at = now_mono
-            target_sec = max(0.0, expected_ms / 1000.0)
-            self._suppress_until = now_mono + self._echo_suppress_sec
-            self._suppressed_paused = False
-            self._suppressed_position_sec = target_sec
-            self._snapshot_seq += 1
-        self._reset_player_speed()
-        if mpv_seek(self._player, target_sec, exact=True):
-            logger.info(f'ewt-realtime drift seek target_ms={int(round(expected_ms))} drift_ms={int(round(drift_ms))}')
-            return True
+
+            with self._lock:
+                if (self._snapshot_seq != sample_seq or self._pending_local_event_id
+                        or self._applying_state or self._mode != 'realtime'
+                        or now_mono < self._suppress_until):
+                    return False
+                if now_mono - self._last_drift_seek_at < DRIFT_HARD_SEEK_COOLDOWN_SEC:
+                    return False
+                if (self._has_local_snapshot
+                        and self._last_snapshot_pos is not None
+                        and self._last_snapshot_at is not None):
+                    check_now = self._clock()
+                    local_elapsed = max(0.0, check_now - self._last_snapshot_at)
+                    try:
+                        local_rate = float(fresh_snap.get('playback_rate') or self._last_playback_rate or 1.0)
+                    except (TypeError, ValueError):
+                        local_rate = 1.0
+                    if local_rate <= 0:
+                        local_rate = 1.0
+                    expected_local_pos = self._last_snapshot_pos + (
+                        0.0 if self._last_snapshot_paused else local_elapsed * local_rate
+                    )
+                    if (abs(float(fresh_pos) - expected_local_pos) >= self._seek_threshold_sec
+                            or bool(fresh_snap.get('is_paused', False)) != bool(self._last_snapshot_paused)):
+                        unreported_after_reset = self._apply_local_snapshot_locked(
+                            fresh_snap, check_now, expected_seq=sample_seq,
+                        )
+                if unreported_after_reset is None:
+                    self._applying_state = True
+                    self._last_drift_seek_at = now_mono
+                    target_sec = max(0.0, expected_ms / 1000.0)
+                    self._suppress_until = now_mono + self._echo_suppress_sec
+                    self._suppressed_paused = False
+                    self._suppressed_position_sec = target_sec
+                    self._snapshot_seq += 1
+
+            if unreported_after_reset is None:
+                try:
+                    if mpv_seek(self._player, target_sec, exact=True):
+                        logger.info(
+                            f'ewt-realtime drift seek target_ms={int(round(expected_ms))} '
+                            f'drift_ms={int(round(drift_ms))}'
+                        )
+                        return True
+                    return False
+                finally:
+                    with self._lock:
+                        self._applying_state = False
+
+        self._dispatch_local_snapshot_side_effects(unreported_after_reset)
         return False
 
     def _handle_switch_item(self, payload, *, ws=None, generation=None):
@@ -847,6 +961,7 @@ class EwtRealtimeSyncClient:
                 return False
             self._mode = 'waiting'
             self._last_pong_seq = self._ping_seq
+            self._snapshot_seq += 1
         self._reset_player_speed()
         ok = False
         try:
@@ -965,30 +1080,37 @@ class EwtRealtimeSyncClient:
             self._last_snapshot_at = now
             self._snapshot_seq += 1
 
-        if is_paused and self._speed_adjusted:
-            self._reset_player_speed()
-
-        need_seek = (
-            action in ('seek', 'activate', 'resync', 'buffer_resume')
-            or current_pos is None
-            or abs(current_pos - target_sec) >= DEFAULT_REMOTE_SEEK_EPSILON_SEC
-        )
-        need_pause_change = current_paused is None or current_paused != is_paused
-
         applied = True
         error = None
-        try:
-            if need_seek:
-                if not mpv_seek(self._player, target_sec, exact=True):
-                    applied = False
-                    error = 'seek_failed'
-            if applied and need_pause_change:
-                if not mpv_set_pause(self._player, is_paused):
-                    applied = False
-                    error = 'pause_failed'
-        except Exception:
-            applied = False
-            error = 'player_exception'
+        with self._player_lock:
+            if is_paused and self._speed_adjusted:
+                if self._verify_current_media_for_player_op(item_id=item_id, generation=generation) is None:
+                    return False
+                self._reset_player_speed()
+
+            need_seek = (
+                action in ('seek', 'activate', 'resync', 'buffer_resume')
+                or current_pos is None
+                or abs(current_pos - target_sec) >= DEFAULT_REMOTE_SEEK_EPSILON_SEC
+            )
+            need_pause_change = current_paused is None or current_paused != is_paused
+
+            try:
+                if need_seek:
+                    if self._verify_current_media_for_player_op(item_id=item_id, generation=generation) is None:
+                        return False
+                    if not mpv_seek(self._player, target_sec, exact=True):
+                        applied = False
+                        error = 'seek_failed'
+                if applied and need_pause_change:
+                    if self._verify_current_media_for_player_op(item_id=item_id, generation=generation) is None:
+                        return False
+                    if not mpv_set_pause(self._player, is_paused):
+                        applied = False
+                        error = 'pause_failed'
+            except Exception:
+                applied = False
+                error = 'player_exception'
 
         # mpv can accept a command before its property snapshot changes. Keep
         # the wait bounded and never acknowledge a previous playback generation.
@@ -1091,10 +1213,11 @@ class EwtRealtimeSyncClient:
         return bool(reset_rate and (was_active or self._speed_adjusted))
 
     def _reset_player_speed(self):
-        try:
-            mpv_set_speed(self._player, 1.0)
-            with self._lock:
-                self._last_playback_rate = 1.0
-                self._speed_adjusted = False
-        except Exception:
-            pass
+        with self._player_lock:
+            try:
+                mpv_set_speed(self._player, 1.0)
+                with self._lock:
+                    self._last_playback_rate = 1.0
+                    self._speed_adjusted = False
+            except Exception:
+                pass
