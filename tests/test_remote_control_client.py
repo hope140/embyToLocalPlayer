@@ -1652,6 +1652,72 @@ class RemoteControlClientTests(unittest.TestCase):
         msg_types = [f['MessageType'] for f in sent]
         self.assertEqual(msg_types, ['WatchTogetherSyncSwitchItem'])
 
+    def test_remote_state_on_switched_ep_empty_title_and_stale_sample_seq(self):
+        now = [100.0]
+        sent = []
+        player = FakePlayer()
+        player.position = 20.0
+        player.paused = False
+        player.media_title = 'Ep 1'
+        api = FakeSessionApi()
+        api.item_id = 'item-ep1'
+        api.media_source_id = 'ms-ep1'
+        client = RemoteControlClient(
+            {'server': 'emby', 'remote_control_enabled': True, 'ewt_realtime_sync': True},
+            player=player, session_api=api, enabled=True, clock=lambda: now[0],
+        )
+        client.episodes_by_title = {
+            'Ep 1': {'item_id': 'item-ep1', 'media_source_id': 'ms-ep1'},
+            'Ep 2': {'item_id': 'item-ep2', 'media_source_id': 'ms-ep2'},
+        }
+        client.realtime_sync._send_ws_message = lambda frame, **_: sent.append(frame) or True
+
+        client.publish_snapshot(client._snapshot(), now=now[0])
+        client.realtime_sync.on_ws_connected(generation=1)
+        client.realtime_sync.handle_message('WatchTogetherSyncWelcome', {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r1',
+            'IsPrimary': True, 'PeerConnected': True, 'State': {'Revision': 5},
+        })
+        now[0] += 0.2
+        player.position = 20.2
+        client.publish_snapshot(client._snapshot(), now=now[0])
+        sent.clear()
+
+        # Out-of-order _sample_seq: report thread sampled 70s earlier, WS sampled 102s later.
+        player.position = 70.0
+        older_snap = client._snapshot()
+        now[0] += 0.2
+        player.position = 102.0
+        newer_snap = client._snapshot()
+        self.assertTrue(client.realtime_sync.on_local_snapshot(newer_snap, now=now[0]))
+        now[0] += 0.05
+        # Delivering older_snap with a later wall clock must be rejected by _sample_seq.
+        self.assertFalse(client.realtime_sync.on_local_snapshot(older_snap, now=now[0]))
+        event_positions = [
+            json.loads(f['Data'])['positionMs']
+            for f in sent if f['MessageType'] == 'WatchTogetherSyncEvent'
+        ]
+        self.assertEqual(event_positions, [102000])
+        sent.clear()
+
+        # Transition with temporarily empty media_title must not emit Ep 1 seek.
+        now[0] += 0.2
+        player.media_title = ''
+        player.position = 0.2
+        client.publish_snapshot(client._snapshot(), now=now[0])
+        self.assertEqual(sent, [])
+
+        # Once on Ep 2 before poll switches episode, remote State for Ep 1 must not seek Ep 2.
+        player.media_title = 'Ep 2'
+        player.position = 0.2
+        self.assertFalse(client.realtime_sync.handle_message('WatchTogetherSyncState', {
+            'Revision': 6, 'EventId': 'ep1-seek', 'Action': 'seek',
+            'ItemId': 'item-ep1', 'PositionMs': 10000, 'IsPaused': False,
+            'PlaybackRate': 1.0, 'ServerUtcMs': 1798436000400,
+        }))
+        self.assertAlmostEqual(player.position, 0.2, delta=0.05)
+        self.assertEqual(sent, [])
+
 
 if __name__ == '__main__':
     unittest.main()

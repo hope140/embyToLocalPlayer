@@ -258,6 +258,7 @@ class RemoteControlClient:
         self._capabilities_generation = None
         self._capabilities_attempt = 0
         self._last_snapshot = None
+        self._snapshot_sample_seq = 0
         self._last_report_at = None
         self._last_snapshot_at = None
         self._last_position = None
@@ -1474,21 +1475,27 @@ class RemoteControlClient:
 
     def _snapshot(self):
         with self._snapshot_lock:
-            return get_mpv_snapshot(self.player)
+            snap = get_mpv_snapshot(self.player)
+            if isinstance(snap, dict):
+                self._snapshot_sample_seq += 1
+                snap = dict(snap)
+                snap['_sample_seq'] = self._snapshot_sample_seq
+            return snap
 
     def _snapshot_matches_current_media(self, snapshot):
         if not isinstance(snapshot, dict):
             return False
-        media_title = snapshot.get('media_title')
+        media_title = str(snapshot.get('media_title') or '').strip()
+        last_title = str((self._last_snapshot or {}).get('media_title') or '').strip()
+        expected_title = last_title or getattr(self.realtime_sync, '_last_snapshot_media_title', '')
         if not media_title:
-            return True
+            return not bool(expected_title or self.episodes_by_title)
         ep = self.episodes_by_title.get(media_title)
         if ep and ep.get('item_id'):
             current_item_id = str(getattr(self.session_api, 'item_id', '') or '')
             if current_item_id and str(ep.get('item_id')).casefold() != current_item_id.casefold():
                 return False
-        last_title = (self._last_snapshot or {}).get('media_title')
-        if last_title and media_title != last_title:
+        if expected_title and media_title != expected_title:
             return False
         return True
 

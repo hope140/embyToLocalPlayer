@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from unittest import mock
 
@@ -671,6 +672,140 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertEqual(self.sent, [])
         self.assertAlmostEqual(self.mpv.position, 0.2, delta=0.05)
         self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
+
+    def test_concurrent_pong_with_stale_snapshot_cannot_revert_newer_local_seek(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 5},
+        })
+        self.mpv.position = 20.0
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        entered_get_snapshot = threading.Event()
+        release_pong_thread = threading.Event()
+
+        def blocking_snapshot():
+            snap = {
+                'position_sec': 70.0,
+                'is_paused': False,
+                'duration_sec': 1800.0,
+                'media_title': 'ep1.mkv',
+                'playback_rate': 1.0,
+                'is_buffering': False,
+            }
+            entered_get_snapshot.set()
+            release_pong_thread.wait(2.0)
+            return snap
+
+        self.client._get_snapshot = blocking_snapshot
+
+        pong_payload = {
+            'Seq': 1, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 5,
+                'PositionMs': 20200, 'IsPaused': False, 'PlaybackRate': 1.0,
+                'ServerUtcMs': self.now_utc_ms,
+            },
+        }
+        ws_thread = threading.Thread(
+            target=self.client.handle_message,
+            args=(MSG_PONG, pong_payload),
+        )
+        ws_thread.start()
+        self.assertTrue(entered_get_snapshot.wait(2.0))
+
+        # Report thread observes drag #1 (70s) and drag #2 (102s) while WS thread is paused with stale 70s snapshot.
+        self.now_mono += 0.2
+        self.mpv.position = 70.0
+        self.assertTrue(self.client.on_local_snapshot(self.mpv.snapshot()))
+        self.now_mono += 0.2
+        self.mpv.position = 102.0
+        self.assertTrue(self.client.on_local_snapshot(self.mpv.snapshot()))
+
+        # Resume WS thread with stale 70s snapshot; must be discarded.
+        release_pong_thread.set()
+        ws_thread.join(timeout=2.0)
+        self.assertFalse(ws_thread.is_alive())
+
+        event_positions = [
+            json.loads(f['Data'])['positionMs']
+            for f in self.sent
+            if f['MessageType'] == MSG_EVENT
+        ]
+        self.assertEqual(event_positions, [70000, 102000])
+        self.assertAlmostEqual(self.mpv.position, 102.0, delta=0.05)
+        self.assertAlmostEqual(self.client._last_snapshot_pos, 102.0, delta=0.05)
+
+    def test_remote_state_and_empty_media_title_cannot_control_switched_episode(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 5},
+        })
+        self.mpv.position = 1400.0
+        self.mpv.media_title = 'ep1.mkv'
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.client.handle_message(MSG_ACK, {
+            'Accepted': True, 'Revision': 6, 'EventId': self._sent_payload(-1)[1]['eventId'],
+        })
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        # Case 1: Ep 2 is playing at 0.2s, remote State for Ep 1 (seek to 10s) arrives.
+        self.now_mono += 0.2
+        self.mpv.media_title = 'ep2.mkv'
+        self.mpv.position = 0.2
+        self.assertFalse(self.client.handle_message(MSG_STATE, {
+            'Revision': 7, 'EventId': 'remote-ep1-seek', 'Action': 'seek',
+            'ItemId': 'item-100', 'PositionMs': 10000, 'IsPaused': False,
+            'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+        }))
+        self.assertAlmostEqual(self.mpv.position, 0.2, delta=0.05)
+        self.assertEqual(self.sent, [])
+        self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
+
+        # Case 2: media_title temporarily empty during episode transition -> Pong, snapshot, and State all ignored.
+        self.now_mono += 0.2
+        self.mpv.media_title = ''
+        self.mpv.position = 0.2
+        self.assertFalse(self.client.on_local_snapshot(self.mpv.snapshot()))
+        self.client.handle_message(MSG_PONG, {
+            'Seq': 1, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 6,
+                'PositionMs': 1400400, 'IsPaused': False, 'PlaybackRate': 1.0,
+                'ServerUtcMs': self.now_utc_ms,
+            },
+        })
+        self.assertFalse(self.client.handle_message(MSG_STATE, {
+            'Revision': 7, 'EventId': 'remote-ep1-seek-2', 'Action': 'seek',
+            'ItemId': 'item-100', 'PositionMs': 10000, 'IsPaused': False,
+            'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+        }))
+        self.assertEqual(self.sent, [])
+        self.assertAlmostEqual(self.mpv.position, 0.2, delta=0.05)
+
+        # Case 3: Episode switches mid-apply before confirmation -> aborts without bogus Ack.
+        self.mpv.media_title = 'ep1.mkv'
+        self.mpv.position = 1400.0
+
+        def seek_then_switch(player, position, *, exact):
+            player.media_title = 'ep2.mkv'
+            player.position = 0.2
+            return True
+
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', side_effect=seek_then_switch):
+            self.assertFalse(self.client.handle_message(MSG_STATE, {
+                'Revision': 8, 'EventId': 'remote-ep1-mid-switch', 'Action': 'seek',
+                'ItemId': 'item-100', 'PositionMs': 10000, 'IsPaused': False,
+                'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            }))
+        self.assertEqual(self.sent, [])
 
 
 if __name__ == '__main__':
