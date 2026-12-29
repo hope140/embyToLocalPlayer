@@ -33,6 +33,7 @@ class FakePlayer:
         self.paused = False
         self.duration = 120.0
         self.speed = 1.0
+        self.media_title = 'episode.mkv'
         self.commands = []
 
     def command(self, *args):
@@ -44,7 +45,7 @@ class FakePlayer:
         if args[:2] == ('get_property', 'duration'):
             return self.duration
         if args[:2] == ('get_property', 'media-title'):
-            return 'episode.mkv'
+            return self.media_title
         if args[:2] == ('get_property', 'speed'):
             return self.speed
         if args[:2] == ('set_property', 'pause'):
@@ -1578,6 +1579,78 @@ class RemoteControlClientTests(unittest.TestCase):
             manager.stop_realtime_playing_feedback()
             self.assertEqual(fake_client.stop.call_count, 1)
             self.assertIsNone(manager.remote_control_client)
+
+    def test_pong_during_auto_episode_switch_does_not_emit_old_item_seek_before_switch_item(self):
+        now = [100.0]
+        sent = []
+        player = FakePlayer()
+        player.position = 1400.0
+        player.paused = False
+        player.media_title = 'Ep 1'
+        api = FakeSessionApi()
+        api.item_id = 'item-ep1'
+        api.media_source_id = 'ms-ep1'
+        client = RemoteControlClient(
+            {
+                'server': 'emby',
+                'remote_control_enabled': True,
+                'ewt_realtime_sync': True,
+            },
+            player=player,
+            session_api=api,
+            enabled=True,
+            clock=lambda: now[0],
+        )
+        client.episodes_by_title = {
+            'Ep 1': {'item_id': 'item-ep1', 'media_source_id': 'ms-ep1'},
+            'Ep 2': {'item_id': 'item-ep2', 'media_source_id': 'ms-ep2'},
+        }
+        client.realtime_sync._send_ws_message = lambda frame, **_: sent.append(frame) or True
+
+        # Initial playback on Ep 1 and realtime active as primary
+        client.publish_snapshot(
+            {'position_sec': 1400.0, 'is_paused': False, 'media_title': 'Ep 1'},
+            now=now[0],
+        )
+        client.realtime_sync.on_ws_connected(generation=1)
+        client.realtime_sync.handle_message('WatchTogetherSyncWelcome', {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r1',
+            'IsPrimary': True, 'PeerConnected': True, 'State': {'Revision': 5},
+        })
+        now[0] += 0.2
+        player.position = 1400.2
+        client.publish_snapshot(
+            {'position_sec': 1400.2, 'is_paused': False, 'media_title': 'Ep 1'},
+            now=now[0],
+        )
+        sent.clear()
+
+        # mpv auto-switches to Ep 2 at 0.2s BEFORE the next snapshot poll
+        now[0] += 0.2
+        player.media_title = 'Ep 2'
+        player.position = 0.2
+        client.realtime_sync.handle_message('WatchTogetherSyncPong', {
+            'Seq': 1, 'RoomId': 'r1', 'Mode': 'realtime', 'IsPrimary': True,
+            'ServerSentUtcMs': 1798436000400,
+            'ServerReceivedUtcMs': 1798436000400,
+            'ClientSentUtcMs': 1798436000400,
+            'State': {
+                'ItemId': 'item-ep1', 'RoomId': 'r1', 'Revision': 5,
+                'PositionMs': 1400400, 'IsPaused': False, 'PlaybackRate': 1.0,
+                'ServerUtcMs': 1798436000400,
+            },
+        })
+        # No bogus Event(seek, item-ep1, 200ms) sent!
+        self.assertEqual(sent, [])
+        self.assertAlmostEqual(player.position, 0.2, delta=0.05)
+
+        # Next regular poll detects Ep 2 and sends SwitchItem cleanly
+        client.publish_snapshot(
+            {'position_sec': 0.2, 'is_paused': False, 'media_title': 'Ep 2'},
+            now=now[0],
+        )
+        msg_types = [f['MessageType'] for f in sent]
+        self.assertEqual(msg_types, ['WatchTogetherSyncSwitchItem'])
 
 
 if __name__ == '__main__':

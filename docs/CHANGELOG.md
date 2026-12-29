@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026.12.29.1-beta
+
+- 修复 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether) 实时同步在 mpv 连续两次拖动进度时，第一次拖动回执提前解除第二次拖动保护窗口导致进度回跳的问题：改为按最新待确认的 `eventId` 精确匹配 `WatchTogetherSyncAck` 与 `Pong.State.EventId` 后再解除保护。
+- 修复 mpv 自动切集进入下一集且常规轮询尚未触发切集前收到旧心跳时，误向上一集发送跳转事件的问题：心跳漂移检测前先核对当前快照媒体身份（`media_title` / `item_id` 与播放列表映射），切集未完成时直接跳过交由常规切集流程处理。
+- 浏览器脚本继续沿用 `2026.12.28`，已安装该版 beta 脚本的用户只需更新程序。
+
 ## 2026.12.29-beta
 
 - 修复 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether) 实时同步在 mpv 连续拖动进度条时被心跳漂移纠偏反向拉回的问题：在收到 `Pong` 时先识别未上报的本地跳转或暂停并立即上报，同时在本地操作待服务端确认期间忽略在途旧版本心跳的漂移纠偏，并清理真实本地操作后的残余回声抑制窗口。

@@ -20,11 +20,12 @@ from utils.ewt_realtime_sync import (
 
 
 class FakeMpv:
-    def __init__(self, position=20.0, paused=False, speed=1.0, buffering=False):
+    def __init__(self, position=20.0, paused=False, speed=1.0, buffering=False, media_title='ep1.mkv'):
         self.position = float(position)
         self.paused = bool(paused)
         self.speed = float(speed)
         self.buffering = bool(buffering)
+        self.media_title = str(media_title)
         self.commands = []
 
     def command(self, name, *args):
@@ -38,7 +39,7 @@ class FakeMpv:
             if prop == 'duration':
                 return 1800.0
             if prop == 'media-title':
-                return 'ep1.mkv'
+                return self.media_title
             if prop == 'speed':
                 return self.speed
             if prop == 'paused-for-cache':
@@ -60,7 +61,7 @@ class FakeMpv:
             'position_sec': self.position,
             'is_paused': self.paused,
             'duration_sec': 1800.0,
-            'media_title': 'ep1.mkv',
+            'media_title': self.media_title,
             'playback_rate': self.speed,
             'is_buffering': self.buffering,
         }
@@ -562,6 +563,114 @@ class EwtRealtimeSyncTests(unittest.TestCase):
             },
         })
         self.assertAlmostEqual(self.mpv.position, 25.0, delta=0.05)
+
+    def test_consecutive_local_seeks_require_matching_event_id_ack_to_clear_guard(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 5},
+        })
+        self.mpv.position = 20.0
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        # First seek: 20s -> 70s
+        self.now_mono += 0.2
+        self.now_utc_ms += 200
+        self.mpv.position = 70.0
+        self.assertTrue(self.client.on_local_snapshot(self.mpv.snapshot()))
+        _, ev1 = self._sent_payload(-1)
+        self.assertEqual(ev1['action'], 'seek')
+        self.assertEqual(ev1['positionMs'], 70000)
+
+        # Second seek before first Ack returns: 70s -> 102s
+        self.now_mono += 0.2
+        self.now_utc_ms += 200
+        self.mpv.position = 102.0
+        self.assertTrue(self.client.on_local_snapshot(self.mpv.snapshot()))
+        _, ev2 = self._sent_payload(-1)
+        self.assertEqual(ev2['action'], 'seek')
+        self.assertEqual(ev2['positionMs'], 102000)
+        self.mpv.commands.clear()
+
+        # First Ack + Pong reflecting first seek arrive; guard MUST remain active for ev2.
+        self.now_mono += 0.05
+        self.now_utc_ms += 50
+        self.client.handle_message(MSG_ACK, {
+            'Accepted': True, 'Revision': 6, 'EventId': ev1['eventId'],
+        })
+        self.client.handle_message(MSG_PONG, {
+            'Seq': 1, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 6,
+                'EventId': ev1['eventId'], 'PositionMs': 70050,
+                'IsPaused': False, 'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            },
+        })
+        self.assertAlmostEqual(self.mpv.position, 102.0, delta=0.05)
+        self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
+
+        # Rejected Ack for older ev1 must also NOT clear ev2's guard.
+        self.client.handle_message(MSG_ACK, {
+            'Accepted': False, 'Revision': 6, 'EventId': ev1['eventId'],
+        })
+        self.client.handle_message(MSG_PONG, {
+            'Seq': 2, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 6,
+                'EventId': ev1['eventId'], 'PositionMs': 70080,
+                'IsPaused': False, 'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            },
+        })
+        self.assertAlmostEqual(self.mpv.position, 102.0, delta=0.05)
+        self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
+
+        # Matching Ack for ev2 clears guard cleanly.
+        self.client.handle_message(MSG_ACK, {
+            'Accepted': True, 'Revision': 7, 'EventId': ev2['eventId'],
+        })
+        self.assertEqual(self.client.revision, 7)
+
+    def test_pong_after_episode_auto_switch_does_not_emit_seek_for_previous_episode(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'IsPrimary': True,
+            'State': {'Revision': 5},
+        })
+        self.mpv.position = 1400.0
+        self.mpv.media_title = 'ep1.mkv'
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.client.handle_message(MSG_ACK, {
+            'Accepted': True, 'Revision': 6, 'EventId': self._sent_payload(-1)[1]['eventId'],
+        })
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        # mpv auto-advances to episode 2 at 0.2s before the next snapshot poll.
+        self.now_mono += 0.2
+        self.now_utc_ms += 200
+        self.mpv.media_title = 'ep2.mkv'
+        self.mpv.position = 0.2
+
+        # Pong for ep1 arrives before poll detects the episode switch.
+        self.client.handle_message(MSG_PONG, {
+            'Seq': 1, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 6,
+                'PositionMs': 1400200, 'IsPaused': False, 'PlaybackRate': 1.0,
+                'ServerUtcMs': self.now_utc_ms,
+            },
+        })
+        # Must neither emit a bogus seek on ep1 nor drift-seek ep2 back to 1400s.
+        self.assertEqual(self.sent, [])
+        self.assertAlmostEqual(self.mpv.position, 0.2, delta=0.05)
+        self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
 
 
 if __name__ == '__main__':

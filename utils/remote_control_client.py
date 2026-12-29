@@ -298,6 +298,7 @@ class RemoteControlClient:
             get_snapshot=self._snapshot,
             player=self.player,
             switch_item_handler=self._handle_remote_switch_item,
+            is_current_media=self._snapshot_matches_current_media,
             clock=self._clock,
             enabled=rt_enabled,
         )
@@ -1474,6 +1475,22 @@ class RemoteControlClient:
     def _snapshot(self):
         with self._snapshot_lock:
             return get_mpv_snapshot(self.player)
+
+    def _snapshot_matches_current_media(self, snapshot):
+        if not isinstance(snapshot, dict):
+            return False
+        media_title = snapshot.get('media_title')
+        if not media_title:
+            return True
+        ep = self.episodes_by_title.get(media_title)
+        if ep and ep.get('item_id'):
+            current_item_id = str(getattr(self.session_api, 'item_id', '') or '')
+            if current_item_id and str(ep.get('item_id')).casefold() != current_item_id.casefold():
+                return False
+        last_title = (self._last_snapshot or {}).get('media_title')
+        if last_title and media_title != last_title:
+            return False
+        return True
 
     def _poll_snapshot_if_due(self, now=None):
         """Poll mpv at a bounded cadence while keeping WS handling frequent."""
