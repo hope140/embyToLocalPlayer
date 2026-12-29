@@ -59,6 +59,7 @@ DRIFT_HARD_SEEK_MS = 2000.0
 DRIFT_SPEED_MIN = 0.94
 DRIFT_SPEED_MAX = 1.06
 DRIFT_HARD_SEEK_COOLDOWN_SEC = 5.0
+LOCAL_ACTION_DRIFT_GUARD_SEC = 2.0
 
 
 def _field(mapping, name, default=None):
@@ -153,6 +154,9 @@ class EwtRealtimeSyncClient:
         self._last_snapshot_paused = None
         self._last_snapshot_buffering = False
         self._last_snapshot_at = None
+        self._has_local_snapshot = False
+        self._local_action_guard_until = 0.0
+        self._pending_local_event_base_rev = None
         self._last_playback_rate = 1.0
         self._last_drift_seek_at = -1e9
         self._speed_adjusted = False
@@ -239,6 +243,9 @@ class EwtRealtimeSyncClient:
             self._last_snapshot_paused = is_paused
             self._last_snapshot_at = now
             self._last_snapshot_buffering = False
+            self._has_local_snapshot = False
+            self._local_action_guard_until = 0.0
+            self._pending_local_event_base_rev = None
             self._last_drift_seek_at = -1e9
             self._suppress_until = 0
             self._mode = 'waiting'
@@ -416,6 +423,7 @@ class EwtRealtimeSyncClient:
             self._last_snapshot_paused = paused
             self._last_snapshot_buffering = buffering
             self._last_snapshot_at = now
+            self._has_local_snapshot = True
             self._last_playback_rate = rate
 
             if self._mode != 'realtime' or prev_pos is None or prev_paused is None:
@@ -459,6 +467,11 @@ class EwtRealtimeSyncClient:
                     action = 'seek'
 
                 if action is not None:
+                    self._suppress_until = 0.0
+                    self._suppressed_paused = None
+                    self._suppressed_position_sec = None
+                    self._local_action_guard_until = now + LOCAL_ACTION_DRIFT_GUARD_SEC
+                    self._pending_local_event_base_rev = self._revision
                     event_payload = {
                         'protocolVersion': PROTOCOL_VERSION,
                         'eventId': f'etlp-{uuid.uuid4().hex[:12]}',
@@ -620,8 +633,13 @@ class EwtRealtimeSyncClient:
             return False
 
         now_mono = self._clock()
+        state_rev = int(_field(state, 'Revision', 0) or 0)
         with self._lock:
             if self._mode != 'realtime' or self._last_snapshot_buffering or now_mono < self._suppress_until:
+                return False
+            if (now_mono < self._local_action_guard_until
+                    and (self._pending_local_event_base_rev is None
+                         or state_rev <= self._pending_local_event_base_rev)):
                 return False
             clock_offset_ms = self._clock_offset_ms if self._has_clock_offset else 0.0
 
@@ -634,6 +652,31 @@ class EwtRealtimeSyncClient:
             return False
         local_pos_sec = snap.get('position_sec')
         if local_pos_sec is None:
+            return False
+
+        unreported_local_change = False
+        with self._lock:
+            if (self._has_local_snapshot
+                    and self._last_snapshot_pos is not None
+                    and self._last_snapshot_at is not None):
+                local_elapsed = max(0.0, now_mono - self._last_snapshot_at)
+                try:
+                    local_rate = float(snap.get('playback_rate') or self._last_playback_rate or 1.0)
+                except (TypeError, ValueError):
+                    local_rate = 1.0
+                if local_rate <= 0:
+                    local_rate = 1.0
+                expected_local_pos = self._last_snapshot_pos + (
+                    0.0 if self._last_snapshot_paused else local_elapsed * local_rate
+                )
+                if (abs(float(local_pos_sec) - expected_local_pos) >= self._seek_threshold_sec
+                        or bool(snap.get('is_paused', False)) != bool(self._last_snapshot_paused)):
+                    unreported_local_change = True
+
+        if unreported_local_change:
+            # A local user seek/pause happened between snapshot polls; emit it
+            # immediately instead of letting an older Pong yank mpv backwards.
+            self.on_local_snapshot(snap, now=now_mono)
             return False
 
         pos_ms = max(0.0, float(_field(state, 'PositionMs', 0) or 0))
@@ -734,6 +777,13 @@ class EwtRealtimeSyncClient:
         with self._lock:
             if accepted and isinstance(rev, (int, float)) and int(rev) > self._revision:
                 self._revision = int(rev)
+                if (self._pending_local_event_base_rev is not None
+                        and self._revision > self._pending_local_event_base_rev):
+                    self._pending_local_event_base_rev = None
+                    self._local_action_guard_until = 0.0
+            elif not accepted:
+                self._pending_local_event_base_rev = None
+                self._local_action_guard_until = 0.0
         return True
 
     def _handle_state(self, payload, *, ws=None, generation=None):
@@ -912,6 +962,8 @@ class EwtRealtimeSyncClient:
         self._suppress_until = 0.0
         self._suppressed_paused = None
         self._suppressed_position_sec = None
+        self._local_action_guard_until = 0.0
+        self._pending_local_event_base_rev = None
         return bool(reset_rate and (was_active or self._speed_adjusted))
 
     def _reset_player_speed(self):

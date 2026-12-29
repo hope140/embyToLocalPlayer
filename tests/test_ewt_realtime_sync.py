@@ -448,6 +448,121 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertEqual(mtype, MSG_HELLO)
         self.assertEqual(hello2['itemId'], 'ep-2')
 
+    def test_pong_does_not_drift_seek_back_unreported_local_seek(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 4},
+        })
+        self.mpv.position = 373.3
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.client.handle_message(MSG_ACK, {'Accepted': True, 'Revision': 5})
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        # User drags mpv to 102s right before Pong(rev=5, 374.5s) arrives.
+        self.now_mono += 1.0
+        self.now_utc_ms += 1000
+        self.mpv.position = 374.3
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.now_mono += 0.2
+        self.now_utc_ms += 200
+        self.mpv.position = 102.0
+        self.client.handle_message(MSG_PONG, {
+            'Seq': 1, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 5,
+                'PositionMs': 374500, 'IsPaused': False, 'PlaybackRate': 1.0,
+                'ServerUtcMs': self.now_utc_ms,
+            },
+        })
+        # Must keep the user's seek and emit MSG_EVENT(seek) instead of pulling back.
+        self.assertAlmostEqual(self.mpv.position, 102.0, delta=0.05)
+        self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
+        mtype, ev = self._sent_payload(-1)
+        self.assertEqual(mtype, MSG_EVENT)
+        self.assertEqual(ev['action'], 'seek')
+        self.assertEqual(ev['positionMs'], 102000)
+
+    def test_inflight_stale_pong_does_not_drift_seek_back_just_sent_local_seek(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 4},
+        })
+        self.mpv.position = 373.3
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.client.handle_message(MSG_ACK, {'Accepted': True, 'Revision': 5})
+        self.sent.clear()
+        self.mpv.commands.clear()
+
+        # Local seek is reported first (baseRevision=5), then stale Pong(rev=5) arrives before Ack(rev=6).
+        self.now_mono += 0.2
+        self.now_utc_ms += 200
+        self.mpv.position = 102.0
+        self.assertTrue(self.client.on_local_snapshot(self.mpv.snapshot()))
+        self.mpv.commands.clear()
+
+        self.now_mono += 0.05
+        self.now_utc_ms += 50
+        self.client.handle_message(MSG_PONG, {
+            'Seq': 2, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 5,
+                'PositionMs': 373550, 'IsPaused': False, 'PlaybackRate': 1.0,
+                'ServerUtcMs': self.now_utc_ms,
+            },
+        })
+        self.assertAlmostEqual(self.mpv.position, 102.0, delta=0.05)
+        self.assertNotIn('seek', [cmd[0] for cmd in self.mpv.commands])
+
+    def test_local_action_clears_stale_echo_suppression_for_rapid_toggle(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {'Accepted': True, 'Mode': 'realtime'})
+        self.client.handle_message(MSG_STATE, {
+            'Revision': 2, 'EventId': 'remote-play', 'Action': 'play', 'ItemId': 'item-100',
+            'PositionMs': 20000, 'IsPaused': False, 'ServerUtcMs': self.now_utc_ms,
+        })
+        self.sent.clear()
+
+        # User pauses 0.4s after remote play, then resumes 0.4s later (still within 1.2s window).
+        self.now_mono += 0.4
+        self.mpv.position = 20.4
+        self.mpv.paused = True
+        self.assertTrue(self.client.on_local_snapshot(self.mpv.snapshot()))
+        self.assertEqual(self._sent_payload(-1)[1]['action'], 'pause')
+
+        self.now_mono += 0.4
+        self.mpv.paused = False
+        self.assertTrue(self.client.on_local_snapshot(self.mpv.snapshot()))
+        self.assertEqual(self._sent_payload(-1)[1]['action'], 'play')
+
+    def test_gradual_drift_still_triggers_hard_seek_with_active_snapshots(self):
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 1},
+        })
+        # Simulate slow drift across regular 0.2s polls until 2.5s behind server.
+        for _ in range(25):
+            self.now_mono += 0.2
+            self.now_utc_ms += 200
+            self.mpv.position += 0.1  # plays at half speed (gradual lag, <1.5s per tick)
+            self.client.on_local_snapshot(self.mpv.snapshot())
+
+        self.client.handle_message(MSG_PONG, {
+            'Seq': 3, 'RoomId': 'r', 'Mode': 'realtime',
+            'ServerSentUtcMs': self.now_utc_ms, 'ServerReceivedUtcMs': self.now_utc_ms,
+            'ClientSentUtcMs': self.now_utc_ms,
+            'State': {
+                'ItemId': 'item-100', 'RoomId': 'r', 'Revision': 1,
+                'PositionMs': 25000, 'IsPaused': False, 'PlaybackRate': 1.0,
+                'ServerUtcMs': self.now_utc_ms,
+            },
+        })
+        self.assertAlmostEqual(self.mpv.position, 25.0, delta=0.05)
+
 
 if __name__ == '__main__':
     unittest.main()

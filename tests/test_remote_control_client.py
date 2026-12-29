@@ -1191,6 +1191,29 @@ class RemoteControlClientTests(unittest.TestCase):
                          ('2', 'src-2', 52000, True))
         self.assertEqual(self.api.reports[-1][0], 'playing')
 
+    def test_realtime_local_snapshot_emits_before_synchronous_http_progress(self):
+        self._start_realtime(True)
+        self.client.publish_snapshot({'position_sec': 10.0, 'is_paused': False, 'media_title': 'ep'})
+        self.client.publish_snapshot({'position_sec': 10.2, 'is_paused': False, 'media_title': 'ep'}, now=1.2)
+        self.ws.sent.clear()
+        order = []
+
+        orig_send = self.ws.send
+        orig_report = self.api.report_progress
+
+        def record_ws(payload):
+            order.append('ws')
+            return orig_send(payload)
+
+        def record_http(**kwargs):
+            order.append('http')
+            return orig_report(**kwargs)
+
+        self.ws.send = record_ws
+        self.api.report_progress = record_http
+        self.client.publish_snapshot({'position_sec': 80.0, 'is_paused': False, 'media_title': 'ep'}, now=1.4)
+        self.assertEqual(order, ['ws', 'http'])
+
     def _switch_fixture(self, *, append=False, loaded=True):
         self.client._single_playback = False
         self.client.episodes_by_title = {

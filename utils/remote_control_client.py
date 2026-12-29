@@ -1554,6 +1554,13 @@ class RemoteControlClient:
             event_name = 'Pause' if paused else 'Unpause'
         elif rate_changed:
             event_name = 'PlaybackRateChange'
+        # Emit real-time WebSocket events before synchronous HTTP reporting so
+        # WAN progress latency cannot delay local seek/pause sync or widen the
+        # drift-reconcile race window.
+        try:
+            self.realtime_sync.on_local_snapshot(snapshot, now=now)
+        except Exception:
+            pass
         if pause_changed or rate_changed or seeked or due or force:
             result = self._report(
                 'report_progress', position, paused, event_name, playback_rate,
@@ -1572,10 +1579,6 @@ class RemoteControlClient:
         self._last_pause = paused
         self._last_playback_rate = playback_rate
         self._last_snapshot_at = now
-        try:
-            self.realtime_sync.on_local_snapshot(snapshot, now=now)
-        except Exception:
-            pass
         return result
 
     def _report_snapshot(self, force=False, snapshot=None):
