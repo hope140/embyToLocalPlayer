@@ -923,6 +923,134 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertFalse(self.mpv.paused)
         self.assertEqual(self.sent, [])
 
+    def test_on_local_snapshot_in_waiting_and_fallback_modes_returns_false_without_exception(self):
+        # Waiting mode before Welcome
+        self.client.on_ws_connected(generation=1)
+        self.assertEqual(self.client.mode, 'waiting')
+        self.now_mono += 0.2
+        self.mpv.position = 20.2
+        self.assertFalse(self.client.on_local_snapshot(self.mpv.snapshot()))
+
+        # Enter realtime then transition to fallback
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 1},
+        })
+        self.client.handle_message(MSG_FALLBACK, {
+            'RoomId': 'r', 'Revision': 2, 'Reason': 'peer_disconnected',
+        })
+        self.assertEqual(self.client.mode, 'fallback')
+        self.now_mono += 0.2
+        self.mpv.position = 25.0
+        self.assertFalse(self.client.on_local_snapshot(self.mpv.snapshot()))
+
+    def test_remote_pause_retries_transient_none_snapshot_and_never_echoes_play(self):
+        # Case 1: transient None before seek recovers within budget -> seek + pause succeeds
+        self.mpv.position = 10.0
+        self.mpv.paused = False
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 1},
+        })
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+
+        clock = mock.Mock()
+        clock.monotonic.side_effect = lambda: self.now_mono
+        clock.sleep.side_effect = lambda seconds: setattr(self, 'now_mono', self.now_mono + seconds)
+        pre_none_left = [2]
+
+        def pre_seek_flaky_snapshot():
+            if pre_none_left[0] > 0:
+                pre_none_left[0] -= 1
+                return None
+            return self.mpv.snapshot()
+
+        self.client._get_snapshot = pre_seek_flaky_snapshot
+        with mock.patch('utils.ewt_realtime_sync.time', clock):
+            self.assertTrue(self.client.handle_message(MSG_STATE, {
+                'Revision': 2, 'EventId': 'pause-pre-none', 'Action': 'pause',
+                'ItemId': 'item-100', 'PositionMs': 30000, 'IsPaused': True,
+                'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            }))
+        self.assertTrue(self.mpv.paused)
+        self.assertAlmostEqual(self.mpv.position, 30.0, delta=0.05)
+        self.assertTrue(self._sent_payload(-1)[1]['applied'])
+
+        # Case 2: transient None right after seek (before pause) recovers -> pause succeeds
+        self.mpv.position = 10.0
+        self.mpv.paused = False
+        self.client._get_snapshot = self.mpv.snapshot
+        self.now_mono += 2.0
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+
+        post_none_left = [0]
+
+        def seek_causes_brief_none(player, position, *, exact):
+            player.position = float(position)
+            post_none_left[0] = 2
+            return True
+
+        def post_seek_flaky_snapshot():
+            if post_none_left[0] > 0:
+                post_none_left[0] -= 1
+                return None
+            return self.mpv.snapshot()
+
+        self.client._get_snapshot = post_seek_flaky_snapshot
+        with mock.patch('utils.ewt_realtime_sync.time', clock), \
+                mock.patch('utils.ewt_realtime_sync.mpv_seek', side_effect=seek_causes_brief_none):
+            self.assertTrue(self.client.handle_message(MSG_STATE, {
+                'Revision': 3, 'EventId': 'pause-post-none', 'Action': 'pause',
+                'ItemId': 'item-100', 'PositionMs': 30000, 'IsPaused': True,
+                'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            }))
+        self.assertTrue(self.mpv.paused)
+        self.assertAlmostEqual(self.mpv.position, 30.0, delta=0.05)
+        self.assertTrue(self._sent_payload(-1)[1]['applied'])
+
+        # Case 3: persistent None after seek times out -> Ack(applied=False), and next poll MUST NOT emit play!
+        self.mpv.position = 10.0
+        self.mpv.paused = False
+        self.client._get_snapshot = self.mpv.snapshot
+        self.now_mono += 2.0
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+
+        permanently_none = [False]
+
+        def seek_makes_snapshot_unavailable(player, position, *, exact):
+            player.position = float(position)
+            permanently_none[0] = True
+            return True
+
+        def unavailable_after_seek():
+            if permanently_none[0]:
+                return None
+            return self.mpv.snapshot()
+
+        self.client._get_snapshot = unavailable_after_seek
+        with mock.patch('utils.ewt_realtime_sync.time', clock), \
+                mock.patch('utils.ewt_realtime_sync.mpv_seek', side_effect=seek_makes_snapshot_unavailable):
+            self.assertFalse(self.client.handle_message(MSG_STATE, {
+                'Revision': 4, 'EventId': 'pause-timeout-none', 'Action': 'pause',
+                'ItemId': 'item-100', 'PositionMs': 30000, 'IsPaused': True,
+                'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            }))
+        self.assertFalse(self.mpv.paused)
+        mtype, ack = self._sent_payload(-1)
+        self.assertEqual(mtype, MSG_ACK)
+        self.assertFalse(ack['applied'])
+        self.assertFalse(ack['actualPaused'])
+
+        # Next regular poll after mpv recovers at 30.2s still playing must NOT emit ANY reverse event!
+        self.sent.clear()
+        permanently_none[0] = False
+        self.now_mono += 0.2
+        self.mpv.position = 30.2
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.assertEqual(self.sent, [])
+
 
 if __name__ == '__main__':
     unittest.main()

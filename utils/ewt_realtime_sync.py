@@ -460,7 +460,7 @@ class EwtRealtimeSyncClient:
         self._last_playback_rate = rate
 
         if self._mode != 'realtime' or prev_pos is None or prev_paused is None:
-            return (False, None, None)
+            return (self._snapshot_seq, False, None, None)
 
         reset_speed_for_pause_or_buf = bool((paused or buffering) and self._speed_adjusted)
         buffer_payload = None
@@ -721,19 +721,45 @@ class EwtRealtimeSyncClient:
             return False
         return True
 
-    def _verify_current_media_for_player_op(self, *, item_id='', generation=None):
+    def _check_media_for_player_op(self, *, item_id='', generation=None):
+        """Return ('ok', snap), ('unavailable', None), or ('aborted', None)."""
+
         with self._lock:
             if (self._retired
                     or (generation is not None and self._generation != generation)
                     or (item_id and self.item_id and item_id.casefold() != self.item_id.casefold())):
-                return None
+                return 'aborted', None
         try:
             snap = self._get_snapshot()
         except Exception:
             snap = None
+        if snap is None:
+            return 'unavailable', None
         if not isinstance(snap, dict) or not self._is_current_media_snapshot(snap):
-            return None
-        return snap
+            return 'aborted', None
+        return 'ok', snap
+
+    def _verify_current_media_for_player_op(self, *, item_id='', generation=None):
+        status, snap = self._check_media_for_player_op(item_id=item_id, generation=generation)
+        return snap if status == 'ok' else None
+
+    def _wait_media_for_player_op(self, *, item_id='', generation=None, timeout_sec=ACK_STATE_TIMEOUT_SEC, started=None):
+        """Verify media identity for a player op, retrying transient None snapshots within budget."""
+
+        status, snap = self._check_media_for_player_op(item_id=item_id, generation=generation)
+        if status != 'unavailable':
+            return status, snap, started
+        if started is None:
+            started = time.monotonic()
+        deadline = started + timeout_sec
+        while True:
+            observed = time.monotonic()
+            if observed >= deadline:
+                return 'unavailable', None, started
+            time.sleep(min(0.05, deadline - observed))
+            status, snap = self._check_media_for_player_op(item_id=item_id, generation=generation)
+            if status != 'unavailable':
+                return status, snap, started
 
     def _reconcile_drift_from_state(self, state, sent_utc_ms=None):
         """Converge small playback drift smoothly via mpv speed, or hard seek if >2s."""
@@ -1029,13 +1055,19 @@ class EwtRealtimeSyncClient:
             if action != 'activate' and self._mode != 'realtime':
                 return False
             clock_offset_ms = self._clock_offset_ms if self._has_clock_offset else 0.0
+            fallback_pos = self._last_snapshot_pos
+            fallback_paused = self._last_snapshot_paused
 
-        current_snap = None
-        try:
-            current_snap = self._get_snapshot()
-        except Exception:
-            current_snap = None
-        if not isinstance(current_snap, dict) or not self._is_current_media_snapshot(current_snap):
+        initial_timeout = (
+            ACK_SEEK_TIMEOUT_SEC
+            if action in ('seek', 'activate', 'resync', 'buffer_resume')
+            else ACK_STATE_TIMEOUT_SEC
+        )
+        op_started = None
+        pre_status, current_snap, op_started = self._wait_media_for_player_op(
+            item_id=item_id, generation=generation, timeout_sec=initial_timeout, started=op_started,
+        )
+        if pre_status == 'aborted':
             return False
 
         target_ms = pos_ms
@@ -1047,14 +1079,52 @@ class EwtRealtimeSyncClient:
 
         current_pos = (
             float(current_snap.get('position_sec'))
-            if current_snap.get('position_sec') is not None
+            if isinstance(current_snap, dict) and current_snap.get('position_sec') is not None
             else None
         )
         current_paused = (
             bool(current_snap.get('is_paused'))
-            if isinstance(current_snap.get('is_paused'), bool)
+            if isinstance(current_snap, dict) and isinstance(current_snap.get('is_paused'), bool)
             else None
         )
+        baseline_pos = current_pos if current_pos is not None else fallback_pos
+        baseline_paused = current_paused if current_paused is not None else fallback_paused
+
+        need_seek = (
+            action in ('seek', 'activate', 'resync', 'buffer_resume')
+            or current_pos is None
+            or abs(current_pos - target_sec) >= DEFAULT_REMOTE_SEEK_EPSILON_SEC
+        )
+        need_pause_change = current_paused is None or current_paused != is_paused
+        op_timeout = ACK_SEEK_TIMEOUT_SEC if need_seek else ACK_STATE_TIMEOUT_SEC
+
+        if pre_status == 'unavailable':
+            # Re-check with full seek budget if need_seek widened the timeout.
+            if op_timeout > initial_timeout:
+                pre_status, current_snap, op_started = self._wait_media_for_player_op(
+                    item_id=item_id, generation=generation, timeout_sec=op_timeout, started=op_started,
+                )
+                if pre_status == 'aborted':
+                    return False
+                if pre_status == 'ok':
+                    current_pos = (
+                        float(current_snap.get('position_sec'))
+                        if current_snap.get('position_sec') is not None
+                        else None
+                    )
+                    current_paused = (
+                        bool(current_snap.get('is_paused'))
+                        if isinstance(current_snap.get('is_paused'), bool)
+                        else None
+                    )
+                    baseline_pos = current_pos if current_pos is not None else fallback_pos
+                    baseline_paused = current_paused if current_paused is not None else fallback_paused
+                    need_seek = (
+                        action in ('seek', 'activate', 'resync', 'buffer_resume')
+                        or current_pos is None
+                        or abs(current_pos - target_sec) >= DEFAULT_REMOTE_SEEK_EPSILON_SEC
+                    )
+                    need_pause_change = current_paused is None or current_paused != is_paused
 
         now = self._clock()
         with self._lock:
@@ -1063,70 +1133,104 @@ class EwtRealtimeSyncClient:
                 return False
             if action != 'activate' and (rev < self._revision or self._mode != 'realtime'):
                 return False
-            if not self._is_current_media_snapshot(current_snap):
+            if pre_status == 'ok' and not self._is_current_media_snapshot(current_snap):
                 return False
             self._room_id = _field(payload, 'RoomId', self._room_id)
             self._last_state_ms = max(self._last_state_ms, server_utc_ms)
             self._mode = 'realtime'
             if rev > 0:
                 self._revision = rev
-            self._suppress_until = now + self._echo_suppress_sec
-            self._suppressed_paused = is_paused
-            self._suppressed_position_sec = target_sec
             self._local_action_guard_until = 0.0
             self._pending_local_event_id = None
-            self._last_snapshot_pos = target_sec
-            self._last_snapshot_paused = is_paused
-            self._last_snapshot_at = now
+            if pre_status == 'ok':
+                self._suppress_until = now + self._echo_suppress_sec
+                self._suppressed_paused = is_paused
+                self._suppressed_position_sec = target_sec
             self._snapshot_seq += 1
+
+        def _abort_state_apply():
+            with self._lock:
+                self._suppress_until = 0.0
+                self._suppressed_paused = None
+                self._suppressed_position_sec = None
+                if baseline_pos is not None:
+                    self._last_snapshot_pos = max(0.0, float(baseline_pos))
+                if baseline_paused is not None:
+                    self._last_snapshot_paused = bool(baseline_paused)
+                self._last_snapshot_at = self._clock()
+                self._snapshot_seq += 1
+            return False
 
         applied = True
         error = None
-        with self._player_lock:
-            if is_paused and self._speed_adjusted:
-                if self._verify_current_media_for_player_op(item_id=item_id, generation=generation) is None:
-                    return False
-                self._reset_player_speed()
-
-            need_seek = (
-                action in ('seek', 'activate', 'resync', 'buffer_resume')
-                or current_pos is None
-                or abs(current_pos - target_sec) >= DEFAULT_REMOTE_SEEK_EPSILON_SEC
-            )
-            need_pause_change = current_paused is None or current_paused != is_paused
-
-            try:
-                if need_seek:
-                    if self._verify_current_media_for_player_op(item_id=item_id, generation=generation) is None:
-                        return False
-                    if not mpv_seek(self._player, target_sec, exact=True):
+        seek_applied = False
+        pause_applied = False
+        if pre_status == 'unavailable':
+            applied = False
+            error = 'snapshot_unavailable'
+        else:
+            with self._player_lock:
+                if is_paused and self._speed_adjusted:
+                    st, _, op_started = self._wait_media_for_player_op(
+                        item_id=item_id, generation=generation, timeout_sec=op_timeout, started=op_started,
+                    )
+                    if st == 'aborted':
+                        return _abort_state_apply()
+                    if st == 'unavailable':
                         applied = False
-                        error = 'seek_failed'
-                if applied and need_pause_change:
-                    if self._verify_current_media_for_player_op(item_id=item_id, generation=generation) is None:
-                        return False
-                    if not mpv_set_pause(self._player, is_paused):
-                        applied = False
-                        error = 'pause_failed'
-            except Exception:
-                applied = False
-                error = 'player_exception'
+                        error = 'snapshot_unavailable'
+                    else:
+                        self._reset_player_speed()
+
+                try:
+                    if applied and need_seek:
+                        st, _, op_started = self._wait_media_for_player_op(
+                            item_id=item_id, generation=generation, timeout_sec=op_timeout, started=op_started,
+                        )
+                        if st == 'aborted':
+                            return _abort_state_apply()
+                        if st == 'unavailable':
+                            applied = False
+                            error = 'snapshot_unavailable'
+                        elif not mpv_seek(self._player, target_sec, exact=True):
+                            applied = False
+                            error = 'seek_failed'
+                        else:
+                            seek_applied = True
+                    if applied and need_pause_change:
+                        st, _, op_started = self._wait_media_for_player_op(
+                            item_id=item_id, generation=generation, timeout_sec=op_timeout, started=op_started,
+                        )
+                        if st == 'aborted':
+                            return _abort_state_apply()
+                        if st == 'unavailable':
+                            applied = False
+                            error = 'snapshot_unavailable'
+                        elif not mpv_set_pause(self._player, is_paused):
+                            applied = False
+                            error = 'pause_failed'
+                        else:
+                            pause_applied = True
+                except Exception:
+                    applied = False
+                    error = 'player_exception'
 
         # mpv can accept a command before its property snapshot changes. Keep
         # the wait bounded and never acknowledge a previous playback generation.
-        started = time.monotonic()
-        deadline = started + (ACK_SEEK_TIMEOUT_SEC if need_seek else ACK_STATE_TIMEOUT_SEC)
+        started = op_started if op_started is not None else time.monotonic()
+        deadline = started + op_timeout
+        after_snap = None
         while True:
             with self._lock:
                 if (self._retired or (generation is not None and self._generation != generation)
                         or (item_id and item_id.casefold() != self.item_id.casefold())):
-                    return False
+                    return _abort_state_apply()
             try:
                 after_snap = self._get_snapshot()
             except Exception:
                 after_snap = None
             if isinstance(after_snap, dict) and not self._is_current_media_snapshot(after_snap):
-                return False
+                return _abort_state_apply()
             if not applied:
                 break
             observed = time.monotonic()
@@ -1144,13 +1248,30 @@ class EwtRealtimeSyncClient:
             time.sleep(min(0.05, deadline - observed))
 
         if isinstance(after_snap, dict) and not self._is_current_media_snapshot(after_snap):
-            return False
-        actual_pos_ms = int(round(
-            float((after_snap or {}).get('position_sec') or 0.0) * 1000
-        ))
-        actual_paused = bool((after_snap or {}).get('is_paused', is_paused))
+            return _abort_state_apply()
+        if isinstance(after_snap, dict) and after_snap.get('position_sec') is not None:
+            actual_pos_sec = max(0.0, float(after_snap.get('position_sec')))
+        elif seek_applied:
+            actual_pos_sec = target_sec
+        elif baseline_pos is not None:
+            actual_pos_sec = max(0.0, float(baseline_pos))
+        else:
+            actual_pos_sec = 0.0
+        if isinstance(after_snap, dict) and isinstance(after_snap.get('is_paused'), bool):
+            actual_paused = bool(after_snap.get('is_paused'))
+        elif applied or pause_applied:
+            actual_paused = is_paused
+        elif baseline_paused is not None:
+            actual_paused = bool(baseline_paused)
+        else:
+            actual_paused = False
+        actual_pos_ms = int(round(actual_pos_sec * 1000))
         with self._lock:
-            self._last_snapshot_pos = max(0.0, actual_pos_ms / 1000.0)
+            if not applied:
+                self._suppress_until = 0.0
+                self._suppressed_paused = None
+                self._suppressed_position_sec = None
+            self._last_snapshot_pos = actual_pos_sec
             self._last_snapshot_paused = actual_paused
             self._last_snapshot_at = self._clock()
             self._snapshot_seq += 1
