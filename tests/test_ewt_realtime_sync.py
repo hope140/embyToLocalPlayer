@@ -1051,6 +1051,80 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.client.on_local_snapshot(self.mpv.snapshot())
         self.assertEqual(self.sent, [])
 
+    def test_aborted_old_episode_state_does_not_overwrite_new_episode_position(self):
+        self.mpv.media_title = 'ep1.mkv'
+        self.mpv.position = 100.0
+        self.mpv.paused = False
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'IsPrimary': True,
+            'State': {'Revision': 1},
+        })
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+
+        def seek_interleaved_with_item_switch(player, position, *, exact):
+            player.media_title = 'ep2.mkv'
+            player.position = 0.2
+            player.paused = False
+            self.client.on_item_changed(
+                'item-ep2', 'ms-ep2',
+                snapshot={'position_sec': 0.2, 'is_paused': False, 'media_title': 'ep2.mkv'},
+                generation=1,
+            )
+            return True
+
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', side_effect=seek_interleaved_with_item_switch):
+            self.assertFalse(self.client.handle_message(MSG_STATE, {
+                'Revision': 2, 'EventId': 'ep1-old-cmd', 'Action': 'seek',
+                'ItemId': 'item-100', 'PositionMs': 120000, 'IsPaused': False,
+                'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            }, generation=1))
+
+        # New episode position (0.2s) MUST NOT be overwritten with old episode's 100s!
+        self.assertAlmostEqual(self.client._last_snapshot_pos, 0.2, delta=0.05)
+        self.now_mono += 5.0
+        self.assertTrue(self.client.on_ws_tick(generation=1))
+        mtype, ping = self._sent_payload(-1)
+        self.assertEqual(mtype, MSG_PING)
+        self.assertEqual(ping['itemId'], 'item-ep2')
+        self.assertEqual(ping['positionMs'], 200)
+
+    def test_snapshot_unavailable_timeout_rebuilds_baseline_without_false_seek(self):
+        self.mpv.position = 10.0
+        self.mpv.paused = False
+        self.client.on_ws_connected(generation=1)
+        self.client.handle_message(MSG_WELCOME, {
+            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r', 'State': {'Revision': 1},
+        })
+        self.client.on_local_snapshot(self.mpv.snapshot())
+        self.sent.clear()
+
+        clock = mock.Mock()
+        clock.monotonic.side_effect = lambda: self.now_mono
+        clock.sleep.side_effect = lambda seconds: setattr(self, 'now_mono', self.now_mono + seconds)
+        self.client._get_snapshot = lambda: None
+
+        with mock.patch('utils.ewt_realtime_sync.time', clock):
+            self.assertFalse(self.client.handle_message(MSG_STATE, {
+                'Revision': 2, 'EventId': 'unavail-timeout', 'Action': 'seek',
+                'ItemId': 'item-100', 'PositionMs': 30000, 'IsPaused': True,
+                'PlaybackRate': 1.0, 'ServerUtcMs': self.now_utc_ms,
+            }))
+        mtype, ack = self._sent_payload(-1)
+        self.assertEqual(mtype, MSG_ACK)
+        self.assertFalse(ack['applied'])
+
+        # Player kept playing naturally to 12.0s during the 1.8s+0.2s outage; recovery MUST NOT emit seek(12000).
+        self.sent.clear()
+        self.client._get_snapshot = self.mpv.snapshot
+        self.now_mono += 0.2
+        self.mpv.position = 12.0
+        self.mpv.paused = False
+        self.assertFalse(self.client.on_local_snapshot(self.mpv.snapshot()))
+        self.assertEqual(self.sent, [])
+        self.assertAlmostEqual(self.client._last_snapshot_pos, 12.0, delta=0.05)
+
 
 if __name__ == '__main__':
     unittest.main()

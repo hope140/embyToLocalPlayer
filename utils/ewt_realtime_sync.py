@@ -1147,18 +1147,21 @@ class EwtRealtimeSyncClient:
                 self._suppressed_paused = is_paused
                 self._suppressed_position_sec = target_sec
             self._snapshot_seq += 1
+            state_commit_seq = self._snapshot_seq
 
         def _abort_state_apply():
             with self._lock:
-                self._suppress_until = 0.0
-                self._suppressed_paused = None
-                self._suppressed_position_sec = None
-                if baseline_pos is not None:
-                    self._last_snapshot_pos = max(0.0, float(baseline_pos))
-                if baseline_paused is not None:
-                    self._last_snapshot_paused = bool(baseline_paused)
-                self._last_snapshot_at = self._clock()
-                self._snapshot_seq += 1
+                same_playback = (
+                    not self._retired
+                    and (generation is None or self._generation == generation)
+                    and (not item_id or not self.item_id or item_id.casefold() == self.item_id.casefold())
+                    and self._snapshot_seq == state_commit_seq
+                )
+                if same_playback:
+                    self._suppress_until = 0.0
+                    self._suppressed_paused = None
+                    self._suppressed_position_sec = None
+                    self._snapshot_seq += 1
             return False
 
         applied = True
@@ -1249,7 +1252,9 @@ class EwtRealtimeSyncClient:
 
         if isinstance(after_snap, dict) and not self._is_current_media_snapshot(after_snap):
             return _abort_state_apply()
-        if isinstance(after_snap, dict) and after_snap.get('position_sec') is not None:
+        has_after_pos = isinstance(after_snap, dict) and after_snap.get('position_sec') is not None
+        has_after_paused = isinstance(after_snap, dict) and isinstance(after_snap.get('is_paused'), bool)
+        if has_after_pos:
             actual_pos_sec = max(0.0, float(after_snap.get('position_sec')))
         elif seek_applied:
             actual_pos_sec = target_sec
@@ -1257,7 +1262,7 @@ class EwtRealtimeSyncClient:
             actual_pos_sec = max(0.0, float(baseline_pos))
         else:
             actual_pos_sec = 0.0
-        if isinstance(after_snap, dict) and isinstance(after_snap.get('is_paused'), bool):
+        if has_after_paused:
             actual_paused = bool(after_snap.get('is_paused'))
         elif applied or pause_applied:
             actual_paused = is_paused
@@ -1267,17 +1272,31 @@ class EwtRealtimeSyncClient:
             actual_paused = False
         actual_pos_ms = int(round(actual_pos_sec * 1000))
         with self._lock:
+            same_playback = (
+                not self._retired
+                and (generation is None or self._generation == generation)
+                and (not item_id or not self.item_id or item_id.casefold() == self.item_id.casefold())
+                and self._snapshot_seq == state_commit_seq
+            )
+            if not same_playback:
+                return False
             if not applied:
                 self._suppress_until = 0.0
                 self._suppressed_paused = None
                 self._suppressed_position_sec = None
-            self._last_snapshot_pos = actual_pos_sec
-            self._last_snapshot_paused = actual_paused
-            self._last_snapshot_at = self._clock()
+            if has_after_pos and has_after_paused:
+                self._last_snapshot_pos = actual_pos_sec
+                self._last_snapshot_paused = actual_paused
+                self._last_snapshot_at = self._clock()
+                after_sample_seq = after_snap.get('_sample_seq')
+                if isinstance(after_sample_seq, int) and after_sample_seq > self._last_sample_seq:
+                    self._last_sample_seq = after_sample_seq
+            else:
+                self._last_snapshot_pos = None
+                self._last_snapshot_paused = None
+                self._last_snapshot_at = None
+                self._has_local_snapshot = False
             self._snapshot_seq += 1
-            after_sample_seq = after_snap.get('_sample_seq') if isinstance(after_snap, dict) else None
-            if isinstance(after_sample_seq, int) and after_sample_seq > self._last_sample_seq:
-                self._last_sample_seq = after_sample_seq
 
         self._send_v1(
             MSG_ACK,
