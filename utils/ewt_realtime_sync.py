@@ -87,7 +87,9 @@ class _Sample:
             return None
         if self.paused != previous.paused:
             return 'pause' if self.paused else 'play'
-        if abs(self.ms - previous.projected(self.at)) >= threshold:
+        # A late sample can fall behind the clock without a backward seek.
+        drift = self.ms - previous.projected(self.at)
+        if drift >= threshold or (self.ms < previous.ms and drift <= -threshold):
             return 'seek'
         if abs(self.speed - previous.speed) >= .001:
             return 'setRate'

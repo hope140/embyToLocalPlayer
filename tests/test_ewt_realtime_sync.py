@@ -514,6 +514,17 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.client.pump()
         self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
 
+    def test_delayed_sample_with_stalled_or_slow_progress_is_not_a_seek(self):
+        self.bind(paused=False)
+        self.observe(2.5, position=120.)
+        self.observe(2.5, position=120.25)
+        self.observe(.25, position=120.5)
+        self.assertNotIn(MSG_INTENT, [kind for kind, _ in self.sent])
+        self.observe(2., position=119.)
+        self.observe(2., position=122.5)
+        self.assertEqual([('seek', 119000), ('seek', 122500)],
+                         [(p['action'], p['positionMs']) for k, p in self.sent if k == MSG_INTENT])
+
     def test_unreported_seek_is_observed_before_clock_correction(self):
         self.bind(paused=False)
         self.mpv.position = 200.

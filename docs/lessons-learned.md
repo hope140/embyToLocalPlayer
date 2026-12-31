@@ -32,6 +32,10 @@
 - 验证：`RemoteControlClient` 的 `seek_threshold` 逻辑和
   `test_normal_progress_does_not_look_like_a_seek`。
 
+- V2 采样延迟时，即使没有缓冲信号，画面停住或慢速前进也会落后于预计位置。
+  判断回拖还需要当前进度小于上次实测进度。验证见
+  `test_delayed_sample_with_stalled_or_slow_progress_is_not_a_seek`。
+
 - 房间正在播放且等待缓冲时，本端若仍在填充缓存，应继续报告实际状态，避免自动定位或暂停。
   恢复后要区分迟到的等待消息与服务端收到恢复报告后仍然要求等待的情况。
   验证见 `test_local_cache_wait_reports_recovery_without_seeking_or_pausing_itself`
