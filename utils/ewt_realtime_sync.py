@@ -130,6 +130,9 @@ class _Goal:
         elapsed = 0 if self.paused else max(0, now * 1000 + offset - self.anchor)
         return int(self.position + elapsed * self.rate + .5)
 
+    def matches(self, item, source):
+        return _same(self.item, item) and (not self.source or _same(self.source, source))
+
 
 @dataclass(frozen=True)
 class _Operation:
@@ -400,14 +403,17 @@ class EwtRealtimeSyncClient:
                 goal = _Goal.parse(d, now)
                 if not goal or (b.target and (goal.rev < b.target.rev or goal.media_rev < b.target.media_rev)):
                     return False
-                if not b.target and (not _same(goal.item, self.item_id) or (
-                        goal.source and self.media_source_id and not _same(goal.source, self.media_source_id))):
-                    return False
                 if b.target and goal.media_rev == b.target.media_rev and not _same(goal.item, b.target.item):
                     return False
                 if not b.epoch:
+                    if goal.matches(self.item_id, self.media_source_id):
+                        b.loaded_rev = goal.media_rev
+                    elif not (goal.rev == goal.media_rev == 1 and goal.hold == 'resync'
+                              and not b.primary and d.get('isprimary') is False):
+                        return False
+                    # Explicit peer resync starts at loaded_rev=0. The normal
+                    # media change path advances it only after mpv confirms.
                     b.expires = now + LEASE
-                    b.loaded_rev = goal.media_rev
                 self._echo(b, d, now)
                 accepted = d.get('acceptedseq', 0)
                 if _number(accepted):
@@ -562,10 +568,8 @@ class EwtRealtimeSyncClient:
                     return True
             if not goal:
                 return self._bind(b)
-            different = (not _same(self.item_id, goal.item) or
-                         (goal.source and self.media_source_id and not _same(goal.source, self.media_source_id)))
-            if different:
-                if b.primary or not b.loaded_rev or goal.media_rev <= b.loaded_rev:
+            if not goal.matches(self.item_id, self.media_source_id):
+                if b.primary or goal.media_rev <= b.loaded_rev:
                     return False
                 if not self._load(b, goal):
                     return False

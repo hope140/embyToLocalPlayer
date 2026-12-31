@@ -328,6 +328,37 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertFalse(self.client.is_realtime_active)
         self.assertEqual([], self.mpv.commands)
 
+    def test_explicit_first_peer_resync_loads_and_confirms_exact_media_once(self):
+        self.invite()
+        previous = self.body['playbackId']
+        goal = dict(ItemId='ep2', MediaSourceId='ms2', AnchorMs=53000, Hold='resync', Intent='play')
+        self.assertTrue(self.target(**goal))
+        self.switch.assert_called_once()
+        args = self.switch.call_args.kwargs
+        self.assertEqual(('ep2', 'ms2', True), (args['item_id'], args['media_source_id'], args['is_paused']))
+        self.assertEqual(('ep1', 0, 'loading'), (self.sent[-2][1]['itemId'], self.sent[-2][1]['mediaRev'],
+                                               self.sent[-2][1]['phase']))
+        self.assertNotEqual(previous, self.body['playbackId'])
+        self.assertEqual(('ep2', 'ms2', 1, 1, 53000), (self.body['itemId'], self.body['mediaSourceId'],
+                                                        self.body['mediaRev'], self.body['appliedRev'],
+                                                        self.body['positionMs']))
+        self.target(**goal)
+        self.switch.assert_called_once()
+
+    def test_first_mismatch_rejected_without_explicit_peer_resync(self):
+        self.invite()
+        for changes in ({}, {'Hold': 'loading'}, {'Hold': 'resync', 'IsPrimary': True},
+                        {'Hold': 'resync', 'Rev': 2}, {'Hold': 'resync', 'MediaRev': 2, 'Rev': 2}):
+            self.assertFalse(self.target(ItemId='ep2', MediaSourceId='ms2', **changes))
+        self.assertFalse(self.target(MediaSourceId='other'))
+        self.client.media_source_id = ''
+        self.assertFalse(self.target(MediaSourceId='ms1'))
+        self.invite(IsPrimary=True, InviteId='primary')
+        self.assertFalse(self.target(InviteId='primary', Hold='resync', ItemId='ep2', IsPrimary=False))
+        self.assertEqual('binding', self.client.mode)
+        self.switch.assert_not_called()
+        self.assertEqual([], self.mpv.commands)
+
     def test_switch_honours_exact_media_and_reports_real_properties(self):
         self.bind()
         self.target(Rev=2, MediaRev=2, ItemId='ep2', MediaSourceId='ms2', AnchorMs=30000, Hold='loading')
