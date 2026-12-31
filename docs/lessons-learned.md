@@ -23,12 +23,13 @@
 - 实时切集时，整季条目与 mpv 当前队列可能顺序不同。按源和路径匹配实际队列，
   等待位置、文件与暂停状态确认，避免提前切换 HTTP 和 WebSocket 身份。
   验证见 `test_remote_switch_exact_source_keeps_queue_and_confirms_loaded_state`。
+- 停播暂停在读取 mpv 属性或恢复倍速期间也可能过期。执行前再查截止时间和播放身份。新邀请即便随后撤回，也会让旧暂停失效。见 `test_slow_rate_restoration_cannot_pause_after_the_deadline` 和 `test_withdrawn_replacement_invitation_cannot_revive_an_old_pause`。
 
 ## 3. 自然播放进度不是手动 Seek
 
 - 现象：轮询位置会因播放时间自然前进，直接比较相邻位置会误报跳转。
-- 结论：按上一位置、暂停状态和经过时间计算 expected position，再以阈值判断明显
-  跳变；不要用周期性 Seek 消除小幅误差。
+- 结论：按上次进度、实际倍速和经过时间预计位置，暂停和缓存停顿时冻结。回拖要求
+  实测位置后退。见 `test_seek_threshold_uses_elapsed_playback_and_requires_real_reverse_motion`。
 - 验证：`RemoteControlClient` 的 `seek_threshold` 逻辑和
   `test_normal_progress_does_not_look_like_a_seek`。
 
@@ -155,6 +156,7 @@
 
 - 普通实时回传已经成功发出 `Stopped` 时，本次播放不再补发带回退秒数的停止事件。切集结束的条目也不在播放器退出时重复结算。重播同一集会清除已结束标记。
 - 停止上报失败时仍尝试普通的 `Playing` 和 `Stopped`，包括短时间观看和时长未知的场景。独立远控会话有自己的身份与关闭流程。
+- 远控首次采样时可能已换集。按实际条目和源发送一次 `Playing`，失败先重试，避免对同一采样追加 `Progress`。停止时只允许同一条目和源的进度兜底。见 `test_episode_change_uses_one_playing_and_resets_progress_baseline` 和 `test_stopped_never_reuses_position_from_preceding_identity`。
 - `tests/test_player_manager_progress.py` 与 `tests/test_http_server_security.py` 分别验证连播及单集路径。
 
 ## 16. 用户脚本日志和动态页面文本要使用安全快照
@@ -207,10 +209,17 @@
 - mpv 先按媒体源匹配起播项。同名文件的标题在队列内消歧。无法构造可区分提示的替代源应安全退回当前单项流播放，不能返回同 Path 的歧义候选。各项网络回退后的重定向按该项实际播放模式处理。
 - 验证：`tests/test_emby_multi_version.py` 的首播、连续播放、章节、缺字段、显式列表与回退场景。
 
-## 20. 长队列前插期间不能按最终位置推断已播放项目
+## 20. mpv 队列就绪与观看进度
 
 - 从长列表中部续播时，mpv 最初的位置 0 指向起播项。前面的集数插入后，同一个位置可能代表未看过的另一集。应等队列变更完成后才记录位置，之前只按标题采样。
 - 250 项队列从第 201 项第 21 秒续播的回环实测曾给第 200 项误报进度。修复后只收到 201、202 两组播放记录。见 `tests/test_players.py` 和 `tests/test_player_manager_progress.py`。
+- 起播即暂停时，进度可能一直是 0。连续读到两个有效位置后，检查视频输出和加载状态，前后复核暂停状态和起播路径，即可建立队列。见 `test_paused_probe_needs_consecutive_finite_samples_and_rechecks_path`。
+- 手动重排或删除后，原队列位置可能已经指向另一集。标题不匹配时再读 `playlist/<位置>/title`。实测移动第 2 条再观看原第 3 条时，只有第 3 条得到 97 秒进度。旧播放器缺少该属性时仍保留原位置回退。
+
+## 21. 预解析成功后仍要核对请求和队列
+
+- 有的直链要求打开媒体时沿用查跳转的 User-Agent。只在对应的起播文件或下一集加载命令中设置，避免影响其他媒体。等待解析时用户可能已经换片或重排，写入前应重新核对队列。见 `test_redirect_matches_lookup_user_agent_only_inside_first_file` 和 `test_late_lookup_after_stop_reorder_replacement_or_transition_does_not_write`。
+- 默认只忽略 `PlaySessionId` 参数，保留其余参数的原始顺序、编码和重复值。成功解析时开始计时，后台清理间隔不决定能否复用。见 `tests/test_redirect_playback.py`。
 
 ## 不应直接沉淀的内容
 

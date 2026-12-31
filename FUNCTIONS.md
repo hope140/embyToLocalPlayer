@@ -153,7 +153,7 @@ prefetch_percent = 90
 | 配置项 | 使用说明 |
 | --- | --- |
 | `use_system_proxy`、`script_proxy`、`player_proxy` | 默认优先读取系统 HTTP 代理。需要手动指定时把第一项设为 `no`，分别填写 Python 请求和播放器 HTTP 代理。这里不支持 SOCKS 格式。 |
-| `redirect_check_host`、`redirect_expire_minute` | 按服务器关键词预查重定向。按分钟设置过期规则，例如 `media:30; video:600`。后台定期检查，改完需重启。 |
+| `redirect_check_host`、`redirect_expire_minute` | 按服务器关键词预查重定向。可按主机关键词或明确路径设置缓存分钟数，例如 `media:30; video:600`。从解析成功开始计时，每次取用检查，设为 0 则该规则不复用。修改后重启生效。 |
 | `update_cdn_url` | 留空走 GitCode 优先、GitHub 备用的更新流程。自定义时使用仅含一个 `{url}` 的 HTTPS 模板，例如 `https://cdn.example.org/{url}`。 |
 | `listen_on_localhost`、`http_server_token` | 默认监听 `127.0.0.1:58000`。非回环监听要求至少 32 个字符的随机令牌，播放、打开文件夹和关闭服务仍仅允许回环 POST。 |
 | `skip_certificate_verify` | 保持 `no`，使用 HTTPS 证书校验。 |
