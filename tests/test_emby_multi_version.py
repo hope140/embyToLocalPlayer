@@ -308,6 +308,7 @@ class EmbyMultiVersionTests(unittest.TestCase):
         backend['MediaSources'] = [source_a, source_b]
         playlist = [{'Id': 'item-a'}, {'Id': 'item-b'}]
         data = self._list_data(playlist_info=playlist)
+        data['redirect_url'] = 'https://cdn.test/startup.mkv'
         with mock.patch.object(data_parser, 'requests_urllib',
                                return_value={'Items': [backend]}), \
                 mock.patch.object(data_parser, 'match_version_range', return_value=True), \
@@ -319,6 +320,7 @@ class EmbyMultiVersionTests(unittest.TestCase):
             rows = data_parser.list_episodes(data)
 
         self.assertEqual(len(rows), 2)
+        self.assertTrue(all('redirect_url' not in row for row in rows))
         self.assertEqual([row['item_id'] for row in rows], ['item-a', 'item-b'])
         self.assertEqual([row['media_source_id'] for row in rows],
                          ['source-a', 'source-b'])

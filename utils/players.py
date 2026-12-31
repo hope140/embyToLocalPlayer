@@ -11,7 +11,7 @@ from numbers import Real
 
 from utils.configs import configs, MyLogger
 from utils.data_parser import list_episodes
-from utils.net_tools import cache_sub_file
+from utils.net_tools import ETLP_USER_AGENT, cache_sub_file
 from utils.python_mpv_jsonipc import MPV, MPVError
 from utils.tools import activate_window_by_pid, is_mpvnet
 
@@ -587,7 +587,13 @@ def mpv_player_start(cmd, start_sec=None, sub_file=None, media_title=None, get_s
     if configs.disable_audio:
         cmd.append('--no-audio')
         # cmd.append('--no-video')
-    logger.info(f'{cmd[:2]}\nargs={cmd[2:]}')
+    # Some destinations bind a signed URL to the agent used during lookup.
+    # Scope the override to this file so later playlist entries keep their own.
+    if (not mpvnet and not mount_disk_mode and not data.get('use_strm_cd2_url')
+            and isinstance(startup_media_path, str) and startup_media_path.startswith(('http://', 'https://'))
+            and startup_media_path == data.get('redirect_url') == data.get('stream_url') == data.get('media_path')):
+        cmd = [cmd[0], '--{', f'--user-agent={ETLP_USER_AGENT}', startup_media_path, '--}', *cmd[2:]]
+    logger.info(f'mpv startup mpvnet={mpvnet} argument_count={len(cmd) - 1}')
     started_at = time.monotonic()
     player = subprocess.Popen(cmd, env=os.environ)
     activate_window_by_pid(player.pid)

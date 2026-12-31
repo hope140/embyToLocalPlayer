@@ -16,6 +16,7 @@ from utils.http_security import (ETLP_PROTOCOL_HEADER, ETLP_PROTOCOL_VERSION,
 ssl_context = ssl.SSLContext() if configs.raw.getboolean('dev', 'skip_certificate_verify', fallback=False) else None
 
 logger = MyLogger()
+ETLP_USER_AGENT = 'embyToLocalPlayer/1.1'
 redirect_url_cache = {}
 subtitle_cache_cleaned = False
 
@@ -46,7 +47,7 @@ def requests_urllib(host, params=None, _json=None, decode=False, timeout=5.0, he
         req.set_proxy(http_proxy, 'http')
         if host.startswith('https'):
             req.set_proxy(http_proxy, 'https')
-    req.add_header('User-Agent', 'embyToLocalPlayer/1.1')
+    req.add_header('User-Agent', ETLP_USER_AGENT)
     headers and [req.add_header(k, v) for k, v in headers.items()]
     has_protocol_header = any(k.lower() == ETLP_PROTOCOL_HEADER.lower() for k in (headers or {}))
     if is_local_http_server_url(host) and not has_protocol_header:
@@ -151,7 +152,7 @@ def check_redirect_cache_expired_loop():
                 if (before + expire) < now:
                     del redirect_url_cache[url]
                     del redirect_time[url]
-                    logger.info(f'redirect_cache_expired: {url}')
+                    logger.info('redirect_cache_expired')
             else:
                 redirect_time[url] = now
                 continue
@@ -174,15 +175,26 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
             redirect_handler,
         ]
         opener = urllib.request.build_opener(*handlers)
-        jump_url = opener.open(requests_urllib(url, req_only=True), timeout=timeout).url
-    except urllib.error.HTTPError as e:
-        if e.code in [301, 302]:
-            jump_url = e.headers['Location'] if e.url == url else e.url
-        else:
-            logger.error(f'{e.code=} get_redirect_url: {str(e)[:100]}')
-            jump_url = e.url
+        request = requests_urllib(url, req_only=True)
+        try:
+            with opener.open(request, timeout=timeout) as response:
+                jump_url = response.url
+        except urllib.error.HTTPError as e:
+            try:
+                if e.code in (301, 302) and e.headers.get('Location'):
+                    jump_url = urllib.parse.urljoin(e.url, e.headers['Location'])
+                else:
+                    logger.error(f'get_redirect_url: HTTP {e.code}')
+            finally:
+                e.close()
+        # A request path may have been quoted without an actual redirect.
+        target = urllib.parse.urlsplit(jump_url)
+        if (target.scheme not in ('http', 'https') or not target.netloc
+                or safe_url(jump_url) == request.full_url):
+            jump_url = url
     except Exception as e:
-        logger.error(f'disable redirect: code={getattr(e, "code", None)} get_redirect_url: {str(e)[:100]}')
+        logger.error(f'get_redirect_url failed error_type={type(e).__name__}')
+        jump_url = url
     _log = f'get_redirect_url: used time={str(time.time() - start)[:4]}'
     if jump_url != url:
         logger.info(f'{_log} success')

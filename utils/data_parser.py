@@ -645,14 +645,15 @@ def parse_received_data_emby(received_data):
     if (is_strm and not strm_direct or is_http_source
             or not strm_local_path_resolved) and not use_strm_local_path:
         mount_disk_mode = False
+    redirect_url = None
     if not mount_disk_mode or (is_http_direct_strm and not use_strm_local_path):
         stream_url = configs.string_replace_by_ini_pair(stream_url, 'dev', 'stream_redirect')
 
         if configs.check_str_match(stream_netloc, 'dev', 'redirect_check_host'):
             _stream_url = get_redirect_url(stream_url)
             if stream_url != _stream_url:
-                logger.info(f'url redirect found {stream_url}')
-                stream_url = _stream_url
+                logger.info('url redirect found')
+                redirect_url = stream_url = _stream_url
 
         if configs.check_str_match(stream_netloc, 'dev', 'stream_prefix', log=False):
             stream_prefix = configs.ini_str_split('dev', 'stream_prefix')[0].strip('/')
@@ -785,6 +786,7 @@ def parse_received_data_emby(received_data):
         media_source_id=media_source_id,
         file_path=file_path,
         stream_url=stream_url,
+        _redirect_check_host=stream_netloc,
         position=position,
         total_sec=total_sec,
         user_id=user_id,
@@ -814,6 +816,8 @@ def parse_received_data_emby(received_data):
         sub_inner_idx=sub_inner_idx,
         size=size,
     )
+    if redirect_url and redirect_url == stream_url == media_path and not mount_disk_mode and not use_strm_cd2_url:
+        result['redirect_url'] = redirect_url
     return result
 
 
@@ -1266,6 +1270,8 @@ def list_episodes(data: dict):
                        f'?api_key={api_key}'
 
         result = data.copy()
+        # The startup redirect belongs only to the file that was opened.
+        result.pop('redirect_url', None)
         # ``data`` describes the first item.  Never let its chapter metadata
         # leak into another episode; each result receives its own normalized
         # values below, including an explicit empty list.
