@@ -66,6 +66,62 @@ class PlaylistPositionFallbackTests(unittest.TestCase):
 
         self.assertEqual(manager.playlist_time, {'EP1': 45})
 
+    def sample_position(self, title, queue, *, change_epoch=False):
+        mpv = mock.Mock()
+        mpv.mpv_playlist_titles = ['EP1', 'EP2', 'EP3']
+        mpv._etlp_positions_ready = True
+        mpv._etlp_playlist_epoch = object()
+        fields = []
+
+        def read(command, name):
+            fields.append(name)
+            if name == 'playlist/1/title':
+                if change_epoch:
+                    mpv._etlp_playlist_epoch = object()
+                if queue is None:
+                    raise OSError('property unavailable')
+                return queue[1]
+            return {'media-title': title, 'time-pos': 97, 'speed': 1, 'playlist-current-pos': 1}.get(name)
+
+        mpv.command.side_effect = read
+        manager = self.make_manager(mpv)
+        with mock.patch('utils.players.time.sleep', side_effect=OSError('stop sampling')), \
+                mock.patch.object(player_manager.configs, 'ini_str_split', return_value=[]):
+            manager.update_playlist_time_loop()
+        self.assertNotIn('playlist', fields)
+        return manager.playlist_time, mpv.mpv_stop_sec_by_pos, fields
+
+    def test_moved_or_removed_entry_never_credits_the_previous_slot_owner(self):
+        for queue in (['EP1', 'EP3', 'EP2'], ['EP1', 'EP3']):
+            with self.subTest(queue=queue):
+                times, positions, fields = self.sample_position('EP3', queue)
+                self.assertEqual({'EP3': 97}, times)
+                self.assertNotIn(1, positions)
+                self.assertEqual(1, fields.count('playlist/1/title'))
+
+    def test_missing_title_after_reorder_uses_only_a_known_live_entry(self):
+        times, positions, _ = self.sample_position('', ['EP1', 'EP3', 'EP2'])
+        self.assertEqual({'EP3': 97}, times)
+        self.assertNotIn(1, positions)
+        times, positions, _ = self.sample_position(None, ['EP1', 'unmanaged'])
+        self.assertNotIn('EP2', times)
+        self.assertFalse(positions)
+
+    def test_matching_title_needs_no_probe_and_lagging_title_keeps_fallback(self):
+        queue = ['EP1', 'EP2', 'EP3']
+        times, _, fields = self.sample_position('EP2', queue)
+        self.assertEqual({'EP2': 97}, times)
+        self.assertNotIn('playlist/1/title', fields)
+        for live in (queue, None, ['EP1', None, 'EP3']):
+            times, positions, _ = self.sample_position('EP1', live)
+            self.assertEqual({1: 97}, positions)
+            self.assertEqual(97, times['EP2'])
+
+    def test_queue_edit_during_entry_probe_discards_position(self):
+        times, positions, _ = self.sample_position('EP3', ['EP1', 'EP2'], change_epoch=True)
+        self.assertEqual({'EP3': 97}, times)
+        self.assertEqual({}, positions)
+
 
 class RealtimePlayingSenderTests(unittest.TestCase):
     def make_data(self):

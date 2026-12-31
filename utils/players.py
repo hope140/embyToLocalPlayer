@@ -820,6 +820,25 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     return playlist_data
 
 
+def _progress_position(mpv, index, media_title):
+    """Validate a fallback against the original ETLP order after a manual queue edit."""
+    titles = getattr(mpv, 'mpv_playlist_titles', None)
+    if not titles or not 0 <= index < len(titles):
+        return None
+    if media_title == titles[index]:
+        return index
+    try:
+        live = mpv.command('get_property', f'playlist/{index}/title')
+    except (OSError, MPVError):
+        live = None
+    if not live or live == titles[index]:
+        # Older players may not expose the entry title.
+        return index
+    if not media_title and titles.count(live) == 1:
+        return titles.index(live)
+    return None
+
+
 def stop_sec_mpv(mpv: MPV, stop_sec_only=True, positions=None, **_):
     if not mpv:
         logger.error('mpv not found, skip stop_sec_mpv')
@@ -863,11 +882,13 @@ def stop_sec_mpv(mpv: MPV, stop_sec_only=True, positions=None, **_):
                 mpv_play_speed[media_title] = speed
                 stop_sec = tmp_sec
                 if not stop_sec_only:
-                    name_stop_sec_dict[media_title] = tmp_sec
+                    if media_title:
+                        name_stop_sec_dict[media_title] = tmp_sec
                     try:
-                        if (positions_ready and getattr(mpv, '_etlp_positions_ready', True)
+                        index = _progress_position(mpv, int(mpv_pos), media_title) if positions_ready else None
+                        if (index is not None and getattr(mpv, '_etlp_positions_ready', True)
                                 and playlist_epoch is getattr(mpv, '_etlp_playlist_epoch', None)):
-                            mpv.mpv_stop_sec_by_pos[int(mpv_pos)] = tmp_sec
+                            mpv.mpv_stop_sec_by_pos[index] = tmp_sec
                     except (TypeError, ValueError):
                         pass
 
