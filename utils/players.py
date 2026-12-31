@@ -631,14 +631,36 @@ _MPV_PLAYLIST_START_TIMEOUT_SECONDS = 10.0
 _MPV_PLAYLIST_START_POLL_SECONDS = 0.1
 
 
+def _paused_mpv_video_ready(mpv):
+    """A stationary clock is usable only with a configured video output on the startup file."""
+    def read(name):
+        return mpv.command('get_property', name)
+
+    try:
+        expected = _mpv_path_key(getattr(mpv, '_etlp_startup_media_path', None))
+        if expected is None or read('pause') is not True or _mpv_path_key(read('path')) != expected:
+            return False
+        if any(read(name) is not False for name in ('idle-active', 'seeking', 'paused-for-cache')):
+            return False
+        if read('vo-configured') is not True:
+            return False
+        output = read('video-out-params')
+        if not isinstance(output, dict) or not all(type(output.get(k)) is int and output[k] > 0 for k in ('w', 'h')):
+            return False
+        return read('pause') is True and _mpv_path_key(read('path')) == expected
+    except Exception:
+        # Missing optional properties must not prevent normal playback startup.
+        return False
+
+
 def _wait_for_mpv_playback_start(mpv, timeout=None):
-    """Wait for the current mpv item to advance before changing its playlist."""
+    """Wait for playback progress or a verified, already loaded paused video."""
 
     if timeout is None:
         timeout = _MPV_PLAYLIST_START_TIMEOUT_SECONDS
     deadline = time.monotonic() + max(0.0, float(timeout))
     last_position = None
-    have_position = False
+    previous_valid = False
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -647,13 +669,15 @@ def _wait_for_mpv_playback_start(mpv, timeout=None):
             position = mpv.command('get_property', 'time-pos')
         except (OSError, MPVError):
             return False
-        if isinstance(position, Real) and not isinstance(position, bool):
+        valid = isinstance(position, Real) and not isinstance(position, bool) and math.isfinite(position)
+        if valid:
             position = float(position)
-            if math.isfinite(position):
-                if have_position and position != last_position:
-                    return True
-                last_position = position
-                have_position = True
+            if last_position is not None and position != last_position:
+                return True
+            if previous_valid and position >= 0 and _paused_mpv_video_ready(mpv):
+                return time.monotonic() < deadline
+            last_position = position
+        previous_valid = valid
         time.sleep(min(_MPV_PLAYLIST_START_POLL_SECONDS, remaining))
 
 

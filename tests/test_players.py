@@ -73,6 +73,86 @@ class _PlaylistFakeMpv(_FakeMpv):
         return super().command(command, *args)
 
 
+class PausedPlaylistTests(unittest.TestCase):
+    @staticmethod
+    def paused_player(position=0, **overrides):
+        mpv = _PlaylistFakeMpv('episode.mkv')
+        mpv._etlp_startup_media_path = mpv.path
+        mpv.auto_advance_time_pos = False
+        mpv.time_pos = position
+        props = {'pause': True, 'idle-active': False, 'seeking': False, 'paused-for-cache': False,
+                 'vo-configured': True, 'video-out-params': {'w': 160, 'h': 90}, **overrides}
+        command = mpv.command
+
+        def read(name, *args):
+            if name == 'get_property' and args[0] in props:
+                value = props[args[0]]
+                return value() if callable(value) else value
+            return command(name, *args)
+
+        mpv.command = mock.Mock(side_effect=read)
+        return mpv
+
+    def test_loaded_paused_video_builds_playlist_without_touching_playback(self):
+        for position in (0, 120):
+            with self.subTest(position=position):
+                mpv = self.paused_player(position)
+                data = dict(media_title='first', item_id='1', media_path=mpv.path, sub_file=None)
+                rows = [data, dict(data, media_title='next', item_id='2', media_path='next.mkv')]
+                with mock.patch.object(players.configs.raw, 'getboolean', return_value=False), \
+                        mock.patch.object(players, '_MPV_PLAYLIST_START_TIMEOUT_SECONDS', .25), \
+                        mock.patch.object(players, '_MPV_PLAYLIST_START_POLL_SECONDS', .01):
+                    players.playlist_add_mpv(mpv, data, eps_data=rows)
+                    self.assertTrue(mpv.playlist_done.wait(1))
+                self.assertEqual(2, mpv.time_pos_reads)
+                self.assertTrue(mpv._etlp_positions_ready)
+                self.assertEqual(['first', 'next'], mpv.mpv_playlist_titles)
+                self.assertEqual(['next.mkv'], [args[0] for args in mpv.load_calls])
+                self.assertFalse(any(c.args[0] in ('seek', 'set_property') for c in mpv.command.call_args_list))
+
+    @staticmethod
+    def wait(mpv):
+        now = 0.
+        def advance(dt):
+            nonlocal now
+            now += dt
+
+        with mock.patch.object(players.time, 'monotonic', side_effect=lambda: now), \
+                mock.patch.object(players.time, 'sleep', side_effect=advance):
+            return players._wait_for_mpv_playback_start(mpv, timeout=.25)
+
+    def test_pause_alone_or_unready_video_does_not_build_playlist(self):
+        for prop, invalid in (('pause', False), ('seeking', True), ('seeking', None),
+                              ('paused-for-cache', True), ('paused-for-cache', None),
+                              ('idle-active', True), ('idle-active', None), ('vo-configured', False),
+                              ('video-out-params', None), ('video-out-params', {'w': 1, 'h': 0}),
+                              ('video-out-params', {'w': True, 'h': 90}), ('path', 'other.mkv')):
+            with self.subTest(prop=prop, invalid=invalid):
+                self.assertFalse(self.wait(self.paused_player(**{prop: invalid})))
+        mpv = self.paused_player()
+        mpv._etlp_startup_media_path = None
+        self.assertFalse(self.wait(mpv))
+
+    def test_paused_probe_needs_consecutive_finite_samples_and_rechecks_path(self):
+        for invalid in (None, float('nan'), float('inf'), False):
+            positions = iter((0, invalid, 0))
+            self.assertFalse(self.wait(self.paused_player(**{'time-pos': lambda: next(positions)})))
+        path = iter(('episode.mkv', 'other.mkv'))
+        self.assertFalse(self.wait(self.paused_player(path=lambda: next(path, 'other.mkv'))))
+
+    def test_advancing_playback_needs_only_position_and_survives_unavailable_pause_probe(self):
+        mpv = self.paused_player()
+        mpv.auto_advance_time_pos = True
+        self.assertTrue(self.wait(mpv))
+        self.assertEqual([mock.call('get_property', 'time-pos')] * 2, mpv.command.call_args_list)
+
+        positions = iter((0, 0, .2))
+        unavailable = mock.Mock(side_effect=players.MPVError('unavailable'))
+        mpv = self.paused_player(**{'time-pos': lambda: next(positions), 'seeking': unavailable})
+        self.assertTrue(self.wait(mpv))
+        unavailable.assert_called_once()
+
+
 class MpvStartupArgumentTests(unittest.TestCase):
     def _start_and_get_command(self, data):
         command = [r'C:\Program140\mpv\mpv.exe', 'http://127.0.0.1:58000/cd2/test']
