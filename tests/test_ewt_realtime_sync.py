@@ -1184,10 +1184,101 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertFalse(self.mpv.paused)
 
     def test_revoke_can_pause_bound_survivor(self):
+        for delay in (0, 9.99):
+            with self.subTest(delay=delay):
+                self.bind(paused=False)
+                self.mpv.commands.clear()
+                self.now += delay
+                self.client.handle_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
+                self.client.pump()
+                self.assertTrue(self.mpv.paused)
+                self.assertEqual('idle', self.client.mode)
+                self.assertEqual([('set_property', ('pause', True))], self.mpv.commands)
+
+    def test_expired_revoke_before_tick_only_restores_owned_speed(self):
         self.bind(paused=False)
+        self.mpv.position = 120.4
+        self.target(Intent='play')
+        self.assertAlmostEqual(.96, self.mpv.speed)
+        self.now += 10.01
         self.client.handle_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
-        self.assertTrue(self.mpv.paused)
         self.assertEqual('idle', self.client.mode)
+        self.assertEqual(1., self.mpv.speed)
+        self.assertFalse(self.mpv.paused)
+
+    def test_queued_survivor_pause_loses_authority_at_lease_deadline(self):
+        self.bind(paused=False)
+        self.assertTrue(self.client.offer_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True)))
+        self.now += 10
+        self.client.pump()
+        self.assertEqual([], self.mpv.commands)
+        self.assertEqual('idle', self.client.mode)
+
+    def test_delayed_revoke_releases_only_a_temporary_room_pause(self):
+        self.bind(paused=False)
+        self.target(Rev=2, Intent='play', Hold='buffering')
+        self.assertTrue(self.mpv.paused)
+        self.client.offer_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
+        self.now += 10
+        self.client.pump()
+        self.assertFalse(self.mpv.paused)
+        self.assertEqual(1, self.mpv.commands.count(('set_property', ('pause', False))))
+
+    def test_slow_rate_restoration_cannot_pause_after_the_deadline(self):
+        self.bind(paused=False)
+        self.mpv.position = 120.4
+        self.target(Intent='play')
+
+        def restore(player, rate):
+            player.speed = rate
+            self.now += 10
+            return True
+
+        with mock.patch('utils.ewt_realtime_sync.mpv_set_speed', side_effect=restore):
+            self.client.handle_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
+        self.assertEqual(1., self.mpv.speed)
+        self.assertFalse(self.mpv.paused)
+
+    def test_reconnect_discards_pending_survivor_pause(self):
+        self.bind(paused=False)
+        self.client.offer_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
+        self.client.on_ws_disconnected(generation=1)
+        self.client.on_ws_connected(generation=2)
+        self.client.pump()
+        self.assertFalse(self.mpv.paused)
+        self.assertEqual([], self.mpv.commands)
+
+    def test_replacement_invitation_does_not_inherit_pending_pause(self):
+        self.bind(paused=False)
+        self.client.offer_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
+        self.invite(InviteId='replacement')
+        self.assertEqual('binding', self.client.mode)
+        self.assertFalse(self.body['paused'])
+        self.assertEqual([], self.mpv.commands)
+
+    def test_withdrawn_replacement_invitation_cannot_revive_an_old_pause(self):
+        self.bind(paused=False)
+
+        def changed_during_read():
+            self.client.offer_message(MSG_INVITE, dict(WIRE['invite'], InviteId='replacement'))
+            self.client.offer_message(MSG_INVITE, dict(WIRE['invite'], Mode='dormant'))
+            return self.mpv.snapshot()
+
+        self.snapshot.side_effect = changed_during_read
+        self.client.handle_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
+        self.assertEqual('idle', self.client.mode)
+        self.assertEqual([], self.mpv.commands)
+
+    def test_previous_room_stop_cannot_pause_newly_selected_media(self):
+        self.bind(primary=True, paused=False)
+        self.target(Rev=2, IsPrimary=True, BaseRate=1.5, Intent='play')
+        self.mpv.commands.clear()
+        self.mpv.media_title = 'other.mkv'
+        self.client.on_item_changed('other', 'other-source', self.mpv.snapshot())
+        self.client.handle_message(MSG_REVOKE, dict(WIRE['revoke'], Pause=True))
+        self.assertFalse(self.mpv.paused)
+        self.assertEqual(1.5, self.mpv.speed)
+        self.assertEqual([], self.mpv.commands)
 
     def test_buffer_timeout_releases_only_the_owned_pause(self):
         self.bind(paused=False)

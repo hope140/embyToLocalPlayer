@@ -225,6 +225,7 @@ class EwtRealtimeSyncClient:
         self._connection = None
         self._binding = None
         self._cleanup = None
+        self._pending_pause = None
         self._last_snapshot_media_title = ''
         self._sample_seq = 0
 
@@ -335,14 +336,17 @@ class EwtRealtimeSyncClient:
     def _release(self, pause=False, stopped=False):
         b = self._binding
         self._binding = None
+        # A reconnect or replacement invitation invalidates an earlier pause
+        # even if the replacement goes dormant before cleanup runs.
+        self._pending_pause = object() if pause else None
         if not b:
             return
-        restore_pause = True if pause else None
-        if (not pause and not stopped and b.held_playback == self._playback and not b.loading
-                and b.target.intent == 'play' and b.target.media_rev == b.loaded_rev):
-            restore_pause = False
-        if restore_pause is not None or b.owned_rate is not None:
-            self._cleanup = (self._playback, b, restore_pause)
+        # Returning a temporary hold is independent of authority to introduce
+        # a new pause, which can expire while the command worker is busy.
+        release_hold = (not stopped and b.held_playback == self._playback and not b.loading
+                        and b.target.intent == 'play' and b.target.media_rev == b.loaded_rev)
+        if pause or release_hold or (b.owned_rate is not None and b.loaded_rev):
+            self._cleanup = (self._playback, b, release_hold, self._pending_pause)
             self._dirty.set()
 
     def on_ws_connected(self, ws=None, generation=None, snapshot=None):
@@ -460,7 +464,10 @@ class EwtRealtimeSyncClient:
             elif kind == MSG_REVOKE.casefold():
                 if b.epoch != (d.get('epoch') or ''):
                     return False
-                self._release(pause=d.get('pause') is True and b.target is not None)
+                pause = (d.get('pause') is True and now < b.expires and not b.loading
+                         and b.target is not None and b.target.media_rev == b.loaded_rev
+                         and b.target.matches(self.item_id, self.media_source_id))
+                self._release(pause=pause)
             else:
                 epoch = d.get('epoch')
                 if now >= b.expires or not epoch or (b.epoch and epoch != b.epoch):
@@ -530,17 +537,33 @@ class EwtRealtimeSyncClient:
             return self._sample(raw, self._clock())
 
     def _cleanup_player(self, cleanup):
-        playback, old, pause = cleanup
+        playback, old, release_hold, pending_pause = cleanup
+
+        def current_sample(raw):
+            if self._playback != playback or self._binding is not None and self._binding.target:
+                return None
+            s = self._sample(raw, self._clock())
+            return s if s and old.sample and old.sample.title == s.title else None
+
+        if old.owned_rate is not None:
+            raw = self._get_snapshot()
+            with self._lock:
+                s = current_sample(raw)
+            if not s:
+                return
+            if abs(s.speed - old.owned_rate) < .001:
+                mpv_set_speed(self._player, old.initial_rate or 1.)
+        if not release_hold and pending_pause is None:
+            return
+        # A speed restoration or native read can outlive the original lease.
         raw = self._get_snapshot()
         with self._lock:
-            if self._playback != playback or self._binding is not None and self._binding.target:
+            s = current_sample(raw)
+            if not s:
                 return
-            s = self._sample(raw, self._clock())
-            if not s or not old.sample or old.sample.title != s.title:
-                return
-        if old.owned_rate is not None and abs(s.speed - old.owned_rate) < .001:
-            mpv_set_speed(self._player, old.initial_rate or 1.)
-        if pause is not None and s.paused != pause:
+            pause = (pending_pause is not None and pending_pause is self._pending_pause
+                     and self._connection is not None and self._binding is None and self._clock() < old.expires)
+        if (pause or release_hold) and s.paused != pause:
             mpv_set_pause(self._player, pause)
 
     def on_item_changed(self, item_id, media_source_id='', snapshot=None, ws=None, generation=None):
