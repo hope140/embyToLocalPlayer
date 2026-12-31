@@ -221,6 +221,63 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertEqual(80, self.mpv.position)
         self.assertEqual([], self.seek_calls())
 
+    def test_third_seek_survives_interleaved_acknowledgements(self):
+        self.bind()
+        self.observe(position=45)
+        first = self.body['seq']
+        self.observe(position=225)
+        second = self.body['seq']
+        self.target(Rev=2, AnchorMs=45000, AcceptedSeq=first)
+        self.observe(position=70)
+        third = self.body['seq']
+        self.target(Rev=3, AnchorMs=225000, AcceptedSeq=second)
+        self.assertEqual(70, self.mpv.position)
+        self.assertEqual([45000, 225000, 70000], [p['positionMs'] for k, p in self.sent if k == MSG_INTENT])
+        self.assertFalse(self.target(Rev=2, AnchorMs=45000, AcceptedSeq=first))
+        self.target(Rev=4, AnchorMs=70000, AcceptedSeq=third)
+        self.assertEqual((4, 70000), (self.body['appliedRev'], self.body['positionMs']))
+        self.assertEqual([], self.mpv.commands)
+
+    def test_user_pause_can_follow_two_pending_seeks(self):
+        self.bind(paused=False)
+        self.observe(position=45)
+        first = self.body['seq']
+        self.observe(position=225)
+        second = self.body['seq']
+        self.target(Rev=2, Intent='play', AnchorMs=45000, AcceptedSeq=first)
+        self.observe(paused=True)
+        self.assertEqual(['seek', 'seek', 'pause'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+        pause = self.body['seq']
+        self.target(Rev=3, Intent='play', AnchorMs=225000, AcceptedSeq=second)
+        self.target(Rev=4, Intent='pause', AnchorMs=225000, AcceptedSeq=pause)
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual(4, self.body['appliedRev'])
+        self.assertEqual([], self.mpv.commands)
+
+    def test_pending_input_never_authorizes_an_unconfirmed_media_revision(self):
+        self.bind()
+        self.observe(position=45)
+        first = self.body['seq']
+        self.observe(position=225)
+        self.target(Rev=2, MediaRev=2, AnchorMs=45000, AcceptedSeq=first, Hold='loading')
+        self.observe(position=70)
+        self.target(Rev=3, MediaRev=2, AnchorMs=45000, AcceptedSeq=first)
+        self.observe(position=80)
+        self.assertEqual([45000, 225000], [p['positionMs'] for k, p in self.sent if k == MSG_INTENT])
+        self.assertEqual([], self.mpv.commands)
+
+    def test_accepted_input_does_not_turn_native_seek_landing_into_an_intent(self):
+        self.bind()
+        self.observe(position=45)
+        first = self.body['seq']
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', return_value=True) as seek:
+            self.target(Rev=2, AnchorMs=225000, AcceptedSeq=first)
+            self.observe(position=225)
+            self.client.pump()
+            seek.assert_called_once()
+        self.assertEqual([45000], [p['positionMs'] for k, p in self.sent if k == MSG_INTENT])
+        self.assertEqual(2, self.body['appliedRev'])
+
     def test_failed_seek_send_releases_binding_and_never_replays_input(self):
         self.bind()
         with mock.patch.object(self.client, '_send_ws_message', return_value=False) as send:

@@ -596,13 +596,16 @@ class EwtRealtimeSyncClient:
                 pending = goal.rev != b.applied or b.operation is not None
                 if pending or buffer_change:
                     self._dirty.set()
+                # An intermediate target cannot be applied until the latest
+                # intent is acknowledged. The user can still adjust this file.
+                continuing = (b.pending_intent > b.accepted and not goal.hold and self._can_take_input(b, goal))
                 # A user can toggle again before the local seek or its acknowledgement.
                 drift_toggle = (goal.rev == b.applied and b.operation and
                                 b.pending_intent > b.operation.start_seq and prev and prev.paused != s.paused)
             toggle = self._cache_toggle(b, goal, prev, s)
             if toggle is not None:
                 return toggle
-            if pending and not drift_toggle and not (buffer_change and goal.buffer_hold):
+            if pending and not (continuing or drift_toggle or (buffer_change and goal.buffer_hold)):
                 return False
             if buffer_change:
                 return self._report(b)
@@ -845,7 +848,7 @@ class EwtRealtimeSyncClient:
                 elif action == 'setRate':
                     b.rate = b.initial_rate = fields['baseRate'] = s.speed
                     b.owned_rate = None
-            return self._intent(b, action, **fields)
+            return self._intent(b, action, expected_goal=goal, **fields)
 
     def _correct(self, b, goal, s):
         drift = s.ms - goal.projected(s.at, b.offset)
