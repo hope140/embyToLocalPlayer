@@ -178,6 +178,8 @@ class _Binding:
     # The playback instance whose pause was introduced solely for a room hold.
     held_playback: str = ''
     offset: float = None
+    clock_measured: bool = False
+    slow_echo: tuple = None
     last_echo: int = 0
     buffered_seq: int = 0
     sent: dict = field(default_factory=dict)
@@ -283,9 +285,13 @@ class EwtRealtimeSyncClient:
             try:
                 frame = {'MessageType': kind, 'Data': json.dumps(
                     dict(version=2, **data), separators=(',', ':'), allow_nan=False)}
-                return bool(self._send_ws_message(frame, ws=ws, generation=generation))
+                sent = bool(self._send_ws_message(frame, ws=ws, generation=generation))
             except Exception:
-                return False
+                sent = False
+            if not sent and kind == MSG_REPORT:
+                with self._lock:
+                    b.sent.pop(data['seq'], None)
+            return sent
 
     def _report(self, b, *, withdraw=False):
         with self._writer:
@@ -394,16 +400,36 @@ class EwtRealtimeSyncClient:
         if not _number(seq) or seq <= b.last_echo or seq not in b.sent:
             return
         sent = b.sent[seq]
-        if now - sent >= LEASE:
+        if not 0 <= sent <= now or now - sent >= LEASE:
             return
         b.last_echo = seq
         b.expires = sent + LEASE
         t1, t2 = d.get('serverreceivems'), d.get('serversendms')
-        if _number(t1) and _number(t2) and t2 >= t1:
-            delay = (now - sent) * 1000 - (t2 - t1)
-            if -2 <= delay <= 1500:
-                sample = ((t1 - sent * 1000) + (t2 - now * 1000)) / 2
-                b.offset = sample if b.offset is None else .75 * b.offset + .25 * sample
+        if not (_number(t1) and _number(t2) and t2 >= t1):
+            return
+        # Compare in the same integer milliseconds as clientSendMs. Subtracting
+        # floating-point seconds first can reject a sample exactly at the limit.
+        t0, t3 = _milliseconds(sent), _milliseconds(now)
+        delay = (t3 - t0) - (t2 - t1)
+        if not -2 <= delay <= PERIOD * 1000:
+            return
+        sample = ((t1 - t0) + (t2 - t3)) / 2
+        if delay <= 1500:
+            b.offset = sample if b.offset is None else .75 * b.offset + .25 * sample
+        elif b.clock_measured:
+            return
+        else:
+            # A pair of independent slow echoes may replace the initial
+            # server-send fallback once, never an established measurement.
+            prior = b.slow_echo
+            if prior and t0 - prior[0] < 1000:
+                return
+            if not prior or t0 - prior[0] >= LEASE * 1000 or abs(sample - prior[1]) > 200:
+                b.slow_echo = (t0, sample)
+                return
+            b.offset = (prior[1] + sample) / 2
+        b.clock_measured = True
+        b.slow_echo = None
 
     def offer_message(self, message_type, payload, *, ws=None, generation=None):
         """Socket thread: validate and replace the slot, never wait on mpv."""

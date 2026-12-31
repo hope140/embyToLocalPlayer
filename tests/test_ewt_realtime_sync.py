@@ -536,6 +536,158 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertFalse(self.observe(position=135.5))
         self.assertEqual(1, len(self.seek_calls()))
 
+    def start_slow_clock(self):
+        # Server time is 4 seconds behind. The first 900 ms each way echo
+        # is not sufficient on its own, so the initial offset is -4900 ms.
+        self.invite()
+        self.now = 10.8
+        self.target(EchoReportSeq=self.body['seq'], ServerReceiveMs=5900, ServerSendMs=5900)
+        return self.body['seq']
+
+    def test_two_slow_echoes_calibrate_once_without_moving_a_frozen_target(self):
+        seq = self.start_slow_clock()
+        self.now = 12.6
+        self.target(EchoReportSeq=seq, ServerReceiveMs=7700, ServerSendMs=7700)
+        self.assertEqual([], self.mpv.commands)
+        self.assertEqual(120, self.mpv.position)
+        self.target(Rev=2, Intent='play', AnchorServerMs=7700, EchoReportSeq=0)
+        self.assertEqual(120900, self.body['positionMs'])
+        self.assertEqual(1, len(self.seek_calls()))
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
+    def test_slow_clock_averages_consistent_offsets_and_excludes_server_work(self):
+        seq = self.start_slow_clock()
+        self.now = 13.8
+        # 3000 ms elapsed, 500 ms processing, second offset -3800 ms.
+        self.target(Rev=2, Intent='play', EchoReportSeq=seq, ServerReceiveMs=8250, ServerSendMs=8750)
+        self.assertEqual(124900, self.body['positionMs'])
+
+    def test_exact_period_round_trip_survives_fractional_monotonic_seconds(self):
+        self.now = .007
+        self.invite()
+        self.now = 1.807
+        self.target(EchoReportSeq=self.body['seq'], ServerReceiveMs=5907, ServerSendMs=5907)
+        self.now = 4.307
+        self.target(Rev=2, Intent='play', AnchorServerMs=8057, EchoReportSeq=self.body['seq'],
+                    ServerReceiveMs=8057, ServerSendMs=8057)
+        self.assertEqual(121250, self.body['positionMs'])
+
+    def test_slow_echo_independence_uses_send_times_instead_of_arrival_times(self):
+        self.invite()
+        first = self.body['seq']
+        self.now = 9.5
+        self.target(EchoReportSeq=0, ServerSendMs=4600)
+        second = self.body['seq']
+        self.now = 10.8
+        self.target(EchoReportSeq=first, ServerReceiveMs=5900, ServerSendMs=5900)
+        self.now = 11.95
+        self.target(Rev=2, Intent='play', EchoReportSeq=second, ServerReceiveMs=6725, ServerSendMs=6725)
+        self.assertEqual(122050, self.body['positionMs'])
+
+    def test_slow_echo_window_includes_reports_sent_one_second_apart(self):
+        self.invite()
+        first = self.body['seq']
+        self.now = 10
+        self.target(EchoReportSeq=0, ServerSendMs=5100)
+        second = self.body['seq']
+        self.now = 10.8
+        self.target(EchoReportSeq=first, ServerReceiveMs=5900, ServerSendMs=5900)
+        self.now = 11.8
+        self.target(Rev=2, Intent='play', EchoReportSeq=second, ServerReceiveMs=6900, ServerSendMs=6900)
+        self.assertEqual(122800, self.body['positionMs'])
+
+    def test_negative_client_interval_cannot_update_fallback(self):
+        seq = self.start_slow_clock()
+        self.now = 10.799
+        self.target(EchoReportSeq=seq, ServerReceiveMs=6800, ServerSendMs=6800)
+        self.now = 12.6
+        self.target(Rev=2, Intent='play', EchoReportSeq=0)
+        self.assertEqual(122700, self.body['positionMs'])
+
+    def test_unmatched_repeated_and_reversed_echoes_cannot_confirm_a_slow_clock(self):
+        seq = self.start_slow_clock()
+        self.now = 12.6
+        for echo in (seq + 1, seq - 1):
+            self.target(EchoReportSeq=echo, ServerReceiveMs=7700, ServerSendMs=7700)
+        self.target(EchoReportSeq=seq, ServerReceiveMs=7800, ServerSendMs=7600)
+        self.target(Rev=2, Intent='play', AnchorServerMs=7700, EchoReportSeq=0)
+        self.assertEqual(120000, self.body['positionMs'])
+        self.assertEqual([], self.seek_calls())
+
+    def test_inconsistent_slow_echoes_do_not_confirm_until_a_new_pair_agrees(self):
+        seq = self.start_slow_clock()
+        self.now = 12.6
+        self.target(EchoReportSeq=seq, ServerReceiveMs=8000, ServerSendMs=8000)
+        self.assertEqual([], self.mpv.commands)
+        self.now = 13.3
+        self.client.on_ws_tick()
+        self.now = 15.1
+        self.target(Rev=2, Intent='play', EchoReportSeq=self.body['seq'], ServerReceiveMs=10500, ServerSendMs=10500)
+        self.assertEqual(126400, self.body['positionMs'])
+
+    def test_new_invitation_does_not_reuse_previous_slow_echo(self):
+        self.start_slow_clock()
+        self.invite(InviteId='new')
+        self.now = 12.6
+        self.target(InviteId='new', Epoch='second', EchoReportSeq=self.body['seq'],
+                    ServerReceiveMs=7700, ServerSendMs=7700, Intent='play', AnchorServerMs=7700)
+        self.assertEqual(120000, self.body['positionMs'])
+        self.assertEqual([], self.seek_calls())
+
+    def test_long_echoes_cannot_override_a_measured_low_latency_clock(self):
+        self.bind()
+        for sent, server in ((11.5, 8900), (14, 11400)):
+            self.now = sent
+            self.assertTrue(self.client.on_ws_tick())
+            self.now += 1.8
+            self.target(EchoReportSeq=self.body['seq'], ServerReceiveMs=server, ServerSendMs=server)
+        self.target(Rev=2, Intent='play', EchoReportSeq=0)
+        self.assertEqual(126800, self.body['positionMs'])
+
+    def test_slow_bootstrap_is_refined_only_by_normal_echoes(self):
+        seq = self.start_slow_clock()
+        self.now = 12.6
+        self.target(EchoReportSeq=seq, ServerReceiveMs=7700, ServerSendMs=7700)
+        for sent, server in ((13.3, 10700), (15.8, 13200)):
+            self.now = sent
+            self.assertTrue(self.client.on_ws_tick())
+            self.now += 1.8
+            self.target(EchoReportSeq=self.body['seq'], ServerReceiveMs=server, ServerSendMs=server)
+        self.now = 18.3
+        self.assertTrue(self.client.on_ws_tick())
+        self.now = 18.5
+        # A 200 ms sample at -3600 ms refines the -4000 ms estimate to -3900.
+        self.target(Rev=2, Intent='play', EchoReportSeq=self.body['seq'], ServerReceiveMs=14800, ServerSendMs=14800)
+        self.assertEqual(129600, self.body['positionMs'])
+
+    def test_slow_pair_cannot_use_an_echo_from_an_earlier_lease_window(self):
+        seq = self.start_slow_clock()
+        # These echoes keep the lease alive but their RTT exceeds 2500 ms.
+        self.now = 13.8
+        self.target(EchoReportSeq=seq, ServerReceiveMs=8300, ServerSendMs=8300)
+        self.assertTrue(self.client.on_ws_tick())
+        self.now = 16.8
+        self.target(EchoReportSeq=self.body['seq'], ServerReceiveMs=11300, ServerSendMs=11300)
+        self.now = 19
+        self.assertTrue(self.client.on_ws_tick())
+        self.now = 20.8
+        self.target(Rev=2, Intent='play', AnchorServerMs=15900, EchoReportSeq=self.body['seq'],
+                    ServerReceiveMs=15900, ServerSendMs=15900)
+        self.assertEqual(120000, self.body['positionMs'])
+
+    def test_failed_report_is_not_an_echo_candidate_or_a_lease_renewal(self):
+        self.start_slow_clock()
+        self.now = 13.3
+        with mock.patch.object(self.client, '_send_ws_message', return_value=False) as failed:
+            self.assertFalse(self.client.on_ws_tick())
+        seq = json.loads(failed.call_args.args[0]['Data'])['seq']
+        self.now = 15.1
+        self.target(EchoReportSeq=seq, ServerReceiveMs=10200, ServerSendMs=10200)
+        self.assertTrue(self.client.is_realtime_active)
+        self.now = 19
+        self.assertFalse(self.client.on_ws_tick())
+        self.assertEqual('idle', self.client.mode)
+
     def test_sixty_seconds_stable_play_no_writes_or_extra_reports(self):
         self.bind(paused=False)
         for i in range(1, 25):
