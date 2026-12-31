@@ -49,6 +49,7 @@
   `X-ETLP-Protocol: 1`；请求体有 1 MiB 上限。超出时脚本精简列表数据并保留条目顺序及所选媒体源。分享日志前要检查查询串、token 和敏感路径。
 - 验证：`utils/http_server.py`、`utils/http_security.py` 和
   `tests/test_http_server_security.py`。
+- Windows 上提前拒绝小型回环 POST 时，正文可能仍在传输。关闭未读连接有时导致客户端在读到状态前报告 10053。先发出原响应，再对长度明确且不超过 8 KiB 的普通回环请求限时丢弃一次未读数据。见 `EarlyPostResponseTests`。
 
 ## 5. 可选依赖和慢存储只能降级
 
@@ -97,6 +98,7 @@
 ## 9. CD2 网关必须区分媒体与 STRM 指针
 
 - 临时地址可以在实际 gRPC 解析前登记。排查时要看解析、回退和播放器打开文件各自的结果。
+- 默认网关最多保留 500 条记录。一次登记整季会挤掉起播和后续队列的地址，520 集场景可在切集时复现 404。只为真正入队和远控选中的媒体登记。远控要把结果写回本次播放中同一条目和源，避免重访时反复登记。见 `test_only_real_mpv_window_uses_gateway_slots_even_in_long_seasons` 和 `test_remote_switch_registers_selected_deferred_source_only_once`。
 - 已映射的媒体在解析失败时先检查允许的本地媒体文件，再尝试登记的网络回退地址，最后检查同名 STRM 指针。入口本身是指针时跳过云端媒体解析，优先使用登记的网络地址。
 - STRM 文件的内容只能用于提取有效的绝对 HTTP 或 HTTPS URL。拒绝带内嵌账号密码的 URL，不能把指针文件当成视频直发。
 - 参照 `utils/http_server.py` 中的 `_cd2_route_decision` 与 `tests/test_clouddrive2_gateway.py` 的本地、网络、指针回退和客户端绑定用例。
