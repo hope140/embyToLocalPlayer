@@ -1573,6 +1573,35 @@ class RemoteControlClientTests(unittest.TestCase):
         ))
         self.assertEqual(self.api.reports[-1][1]['event_name'], 'TimeUpdate')
 
+    def test_delayed_samples_preserve_periodic_reporting_at_rate_or_during_stalls(self):
+        for rate, buffering, position in ((2, False, 18), (.25, False, 11), (1, True, 10),
+                                          (1, False, 10), (1, False, 10.25)):
+            with self.subTest(rate=rate, buffering=buffering, position=position):
+                api = FakeSessionApi()
+                client = RemoteControlClient(session_api=api, player=self.player, report_interval=10)
+                snap = dict(position_sec=10, playback_rate=rate, is_buffering=buffering)
+                self.assertTrue(client.publish_snapshot(snap, now=0))
+                snap['position_sec'] = position
+                self.assertFalse(client.publish_snapshot(snap, now=4))
+                self.assertFalse(client.publish_snapshot(snap, now=9.99))
+                self.assertTrue(client.publish_snapshot(snap, now=10))
+                self.assertEqual(['playing', 'progress'], [k for k, _ in api.reports])
+
+    def test_seek_threshold_uses_elapsed_playback_and_requires_real_reverse_motion(self):
+        snap = dict(position_sec=10, playback_rate=1.5)
+        self.client.publish_snapshot(snap, now=0)
+        self.assertFalse(self.client.publish_snapshot(dict(snap, position_sec=13), now=4))
+        self.assertTrue(self.client.publish_snapshot(dict(snap, position_sec=19), now=6))
+        self.assertTrue(self.client.publish_snapshot(dict(snap, position_sec=17.5), now=7))
+        self.assertEqual([19, 17.5], [p['position_sec'] for k, p in self.api.reports if k == 'progress'])
+
+    def test_buffered_clock_stays_frozen_for_real_seek_detection(self):
+        snap = dict(position_sec=10, is_buffering=True)
+        self.client.publish_snapshot(snap, now=0)
+        self.assertTrue(self.client.publish_snapshot(dict(snap, position_sec=13), now=4))
+        self.assertTrue(self.client.publish_snapshot(snap, now=5))
+        self.assertEqual([13, 10], [p['position_sec'] for k, p in self.api.reports if k == 'progress'])
+
     def test_concurrent_snapshot_reports_serialize_state_and_order(self):
         entered = threading.Event()
         release = threading.Event()

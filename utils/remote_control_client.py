@@ -1608,8 +1608,11 @@ class RemoteControlClient:
         if force or now - self._last_report_at >= self.report_interval:
             return 'TimeUpdate'
         elapsed = max(0.0, now - self._last_snapshot_at)
-        expected = self._last_position + (0.0 if self._last_pause else elapsed)
-        if abs(position - expected) >= self.seek_threshold:
+        frozen = self._last_pause or self._last_snapshot.get('is_buffering')
+        movement = position - self._last_position
+        drift = movement - (0.0 if frozen else elapsed * self._last_playback_rate)
+        # A delayed sample may lag behind the clock without moving backwards.
+        if drift >= self.seek_threshold or (movement < 0 and drift <= -self.seek_threshold):
             return 'TimeUpdate'
         return None
 
