@@ -1168,6 +1168,139 @@ class RemoteControlClientTests(unittest.TestCase):
         self.assertIsNone(client.thread)
         self.assertTrue(all(socket.closed for socket in sockets))
 
+    def queue_connection(self):
+        self.client._ws = self.ws
+        self.client._ws_generation = 1
+        self.client._transport_state_required = True
+        self.client._last_heartbeat_at = 123.
+
+    def consume_one(self):
+        item = self.client._command_queue.get_nowait()
+        try:
+            return self.client._consume_queued_command(item)
+        finally:
+            self.client._command_queue.task_done()
+
+    def test_notification_bursts_leave_pause_and_keepalive_available(self):
+        self.queue_connection()
+        notifications = ('LibraryChanged', 'UserDataChanged', 'Sessions')
+        with mock.patch.object(remote_control_client_module, 'logger') as log:
+            for count in (32, 150):
+                with self.subTest(count=count):
+                    self.client._discard_pending_commands()
+                    self.client._last_heartbeat_at = 123.
+                    self.player.paused = False
+                    for n in range(count):
+                        message = {'MessageType': notifications[n % 3], 'Data': {'Name': 'PRIVATE'}}
+                        self.client._enqueue_ws_message(json.dumps(message), self.ws, 1)
+                    pause = {'MessageType': 'Playstate', 'Data': {'Command': 'Pause'}}
+                    self.assertTrue(self.client._enqueue_ws_message(pause, self.ws, 1))
+                    self.assertTrue(self.client._enqueue_ws_message({'MessageType': 'ForceKeepAlive'}, self.ws, 1))
+                    self.assertEqual(0, self.client._last_heartbeat_at)
+                    self.assertEqual(1, self.client._command_queue.qsize())
+                    self.assertFalse(self.player.paused)
+                    self.assertTrue(self.consume_one())
+                    self.assertTrue(self.player.paused)
+            self.client._enqueue_ws_message({'MessageType': 'PRIVATE'}, self.ws, 1)
+            self.assertNotIn('PRIVATE', str(log.mock_calls))
+
+    def test_worker_does_not_decode_received_envelopes_a_second_time(self):
+        self.queue_connection()
+        seek = json.dumps({'messagetype': 'PlayState', 'data': json.dumps({
+            'PlayState': {'Command': 'Seek', 'SeekPositionSeconds': 44}})}).encode()
+        with mock.patch.object(self.client, '_decode_message', wraps=self.client._decode_message) as decode:
+            self.client._enqueue_ws_message(seek, self.ws, 1)
+            self.client._enqueue_ws_message('{"MessageType":"ForceKeepAlive"}', self.ws, 1)
+            while not self.client._command_queue.empty():
+                self.consume_one()
+            self.assertEqual(2, decode.call_count)
+        self.assertEqual(44, self.player.position)
+        self.assertEqual(0, self.client._last_heartbeat_at)
+
+    def test_force_keepalive_does_not_acknowledge_an_outstanding_ping(self):
+        self.queue_connection()
+        self.client._pending_ping = b'pending'
+        self.client._pending_ping_at = 10.
+        with mock.patch.object(remote_control_client_module, '_decode_json_object') as parse_data:
+            self.assertFalse(self.client._enqueue_ws_message(dict(MessageType='Sessions', Data='[]'), self.ws, 1))
+            self.assertTrue(self.client._enqueue_ws_message(dict(MessageType='ForceKeepAlive'), self.ws, 1))
+            parse_data.assert_not_called()
+        self.assertFalse(self.client._heartbeat(self.ws, 11, generation=1))
+        with self.assertRaises(remote_control_client_module._HeartbeatTimeout):
+            self.client._heartbeat(self.ws, 10 + self.client.heartbeat_timeout, generation=1)
+
+    def test_command_fifo_remains_bounded_and_keepalive_bypasses_full_queue(self):
+        self.queue_connection()
+        expected = []
+        with mock.patch.object(remote_control_client_module.logger, 'info') as log:
+            for n in range(32):
+                if n % 2:
+                    command = dict(MessageType='GeneralCommand',
+                                   Data=dict(Name='DisplayMessage', Arguments={'Text': str(n)}))
+                    expected.append(('show-text', str(n)))
+                else:
+                    command = dict(MessageType='Playstate', Data=dict(Command='Seek', SeekPositionSeconds=n))
+                    expected.append(('seek', n))
+                self.assertTrue(self.client._enqueue_ws_message(command, self.ws, 1))
+            extra = dict(MessageType='Playstate', Data=dict(Command='Pause'))
+            self.assertFalse(self.client._enqueue_ws_message(extra, self.ws, 1))
+            self.assertIn('command_queue_full', str(log.mock_calls))
+            self.assertTrue(self.client._enqueue_ws_message(dict(MessageType='ForceKeepAlive'), self.ws, 1))
+            self.assertEqual(0, self.client._last_heartbeat_at)
+            self.assertEqual(32, self.client._command_queue.qsize())
+            for _ in range(32):
+                self.assertTrue(self.consume_one())
+        self.assertEqual(expected, [c[:2] for c in self.player.commands if c[0] in ('seek', 'show-text')])
+        self.assertFalse(self.player.paused)
+
+    def test_queued_command_rechecks_current_generation_and_play_session(self):
+        self.queue_connection()
+        pause = dict(MessageType='Playstate', Data=dict(Command='Pause', PlaySessionId='session'))
+        display = dict(MessageType='GeneralCommand', Data=dict(Name='DisplayMessage', Text='PRIVATE',
+                                                                PlaySessionId='session'))
+        with mock.patch.object(remote_control_client_module.logger, 'info') as log:
+            self.assertTrue(self.client._enqueue_ws_message(pause, self.ws, 1))
+            self.assertTrue(self.client._enqueue_ws_message(display, self.ws, 1))
+            self.api.play_session_id = 'PRIVATE'
+            self.assertFalse(self.consume_one())
+            self.assertFalse(self.consume_one())
+            self.api.play_session_id = 'session'
+            self.assertTrue(self.client._enqueue_ws_message(pause, self.ws, 1))
+            self.client._ws_generation = 2
+            self.assertFalse(self.consume_one())
+            self.assertFalse(self.client._enqueue_ws_message(dict(MessageType='ForceKeepAlive'), self.ws, 1))
+            self.assertIn('play_session_mismatch', str(log.mock_calls))
+            self.assertIn('stale_websocket_generation', str(log.mock_calls))
+            self.assertNotIn('PRIVATE', str(log.mock_calls))
+        self.assertEqual(123., self.client._last_heartbeat_at)
+        self.assertEqual([], self.player.commands)
+
+    def test_legacy_queue_item_and_aliases_keep_original_wrapper_depth(self):
+        self.queue_connection()
+        pause = dict(MessageType='Playstate', Data=dict(Command='Pause'))
+        self.assertTrue(self.client._consume_queued_command((json.dumps(pause), self.ws, 1)))
+        self.assertTrue(self.client.handle_ws_message(dict(MessageType='Playstate', Data=dict(Command='Unpause'))))
+        nested = dict(MessageType='Playstate', Data=dict(Playstate=pause))
+        self.assertFalse(self.client.process_message(nested))
+        self.assertFalse(self.client.handle_message(('Playstate', pause['Data'], self.ws, 1)))
+        self.assertTrue(self.client._enqueue_ws_message(nested, self.ws, 1))
+        self.assertFalse(self.consume_one())
+        self.assertFalse(self.player.paused)
+
+    def test_queued_realtime_targets_still_coalesce_before_mpv_control(self):
+        self._start_realtime(False)
+        self.player.commands.clear()
+        for revision, position in ((2, 22000), (3, 33000)):
+            target = dict(Version=2, InviteId='i', RoomId='r', Epoch='g', Rev=revision, MediaRev=1,
+                          ItemId=self.api.item_id, MediaSourceId=self.api.media_source_id,
+                          Intent='pause', AnchorMs=position, AnchorServerMs=0)
+            self.assertTrue(self.client._enqueue_ws_message(
+                dict(MessageType='WatchTogetherV2Target', Data=target), self.ws, 1))
+        self.assertTrue(self.client._command_queue.empty())
+        self.assertEqual([], self.player.commands)
+        self.client.realtime_sync.pump()
+        self.assertEqual([('seek', 33., 'absolute+exact')], [c for c in self.player.commands if c[0] == 'seek'])
+
     def test_ws_command_queue_uses_command_worker_and_reports_confirmed_pause(self):
         pause_message = json.dumps({
             'MessageType': 'Playstate',

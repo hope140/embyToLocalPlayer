@@ -42,6 +42,7 @@ _BUILTIN_WEBSOCKET_SHA256 = (
 _CAPABILITIES_RETRY_INTERVAL = 1.0
 _CAPABILITIES_MAX_ATTEMPTS = 3
 _COMMAND_QUEUE_MAXSIZE = 32
+_QUEUED_MESSAGE_TYPES = ('playstate', 'generalcommand')
 _HEARTBEAT_DEFAULT_INTERVAL = 5.0
 _HEARTBEAT_DEFAULT_TIMEOUT = 5.0
 _PAUSE_CONFIRM_TIMEOUT = 0.5
@@ -87,7 +88,8 @@ def _message_type_label(value):
     """Return a known message type or a hash-only label for diagnostics."""
 
     normalized = str(value or "").strip().lower()
-    if normalized in ("playstate", "generalcommand", "forcekeepalive") or is_ewt_realtime_message_type(normalized):
+    if (normalized in _QUEUED_MESSAGE_TYPES or normalized == 'forcekeepalive'
+            or is_ewt_realtime_message_type(normalized)):
         return normalized
     return f"unknown_{_short_hash(normalized)}"
 
@@ -1321,22 +1323,26 @@ class RemoteControlClient:
         )
 
     def _enqueue_ws_message(self, raw_message, ws, generation):
+        message_type, data = self._decode_message(raw_message)
+        message_type_label = _message_type_label(message_type)
         if not self._connection_is_current(ws, generation):
-            message_type, _ = self._decode_message(raw_message)
             logger.info(
                 'remote-control command filtered '
                 f'reason=stale_websocket_generation '
-                f'type={_message_type_label(message_type)}'
+                f'type={message_type_label}'
             )
             return False
-        message_type, data = self._decode_message(raw_message)
         if is_ewt_realtime_message_type(message_type):
             # Don't enqueue one slow player command per revision. New Targets
             # replace the slot even while the worker is opening an episode.
             return self.realtime_sync.offer_message(message_type, data, ws=ws, generation=generation)
-        message_type_label = _message_type_label(message_type)
+        if message_type_label == 'forcekeepalive':
+            return self._dispatch_message(message_type, data, _ws=ws, _generation=generation)
+        if message_type_label not in _QUEUED_MESSAGE_TYPES:
+            logger.debug(f'remote-control websocket message ignored type={message_type_label}')
+            return False
         try:
-            self._command_queue.put_nowait((raw_message, ws, generation))
+            self._command_queue.put_nowait((message_type, data, ws, generation))
         except queue.Full:
             logger.info(
                 'remote-control command filtered '
@@ -1347,9 +1353,12 @@ class RemoteControlClient:
         return True
 
     def _consume_queued_command(self, item):
-        raw_message, ws, generation = item
+        if len(item) == 3:  # Older callers supply a raw envelope.
+            raw_message, ws, generation = item
+            message_type, payload = self._decode_message(raw_message)
+        else:
+            message_type, payload, ws, generation = item
         if not self._connection_is_current(ws, generation):
-            message_type, _ = self._decode_message(raw_message)
             logger.info(
                 'remote-control command filtered '
                 f'reason=stale_websocket_generation '
@@ -1358,9 +1367,7 @@ class RemoteControlClient:
             return False
         self._in_command_worker = True
         try:
-            return self.handle_message(
-                raw_message, _ws=ws, _generation=generation,
-            )
+            return self._dispatch_message(message_type, payload, _ws=ws, _generation=generation)
         finally:
             self._in_command_worker = False
 
@@ -1838,11 +1845,14 @@ class RemoteControlClient:
         if not isinstance(message, dict):
             return None, {}
         message_type = _field(message, 'MessageType')
+        if (str(message_type or '').strip().lower() not in _QUEUED_MESSAGE_TYPES
+                and not is_ewt_realtime_message_type(message_type)):
+            return message_type, {}
         payload = _decode_json_object(_field(message, 'Data', {}))
         # A few Emby-compatible WebSocket wrappers add one extra Data or
         # Playstate/GeneralCommand object.  Unwrap only those known containers;
         # arbitrary nested objects are not treated as commands.
-        for nested_name in ('Data', 'Playstate', 'PlayState', 'GeneralCommand'):
+        for nested_name in ('Data', 'Playstate', 'GeneralCommand'):
             nested = _field(payload, nested_name)
             if isinstance(nested, (dict, str, bytes)):
                 decoded = _decode_json_object(nested)
@@ -1997,11 +2007,14 @@ class RemoteControlClient:
     def handle_message(self, raw_message, *, _ws=None, _generation=None):
         """Parse one Emby WebSocket message and apply supported commands."""
 
+        return self._dispatch_message(*self._decode_message(raw_message), _ws=_ws, _generation=_generation)
+
+    def _dispatch_message(self, message_type, payload, *, _ws, _generation):
+        message_type_label = _message_type_label(message_type)
         if _ws is not None and not self._connection_is_current(_ws, _generation):
-            message_type, _ = self._decode_message(raw_message)
             logger.info(
                 'remote-control command filtered '
-                f'reason=stale_websocket_generation type={_message_type_label(message_type)}'
+                f'reason=stale_websocket_generation type={message_type_label}'
             )
             return False
         if self._transport_state_required:
@@ -2012,16 +2025,12 @@ class RemoteControlClient:
                     current_ws is not _ws or current_generation != _generation
                 ))
             ):
-                message_type, _ = self._decode_message(raw_message)
-                command = _message_type_label(message_type)
                 logger.info(
                     'remote-control command filtered '
-                    f'reason=websocket_unavailable type={command}'
+                    f'reason=websocket_unavailable type={message_type_label}'
                 )
                 return False
 
-        message_type, payload = self._decode_message(raw_message)
-        message_type_label = _message_type_label(message_type)
         logger.info(
             f'remote-control websocket message type={message_type_label}'
         )
@@ -2035,12 +2044,10 @@ class RemoteControlClient:
             )
         if message_type_label == 'forcekeepalive':
             # The next loop iteration sends a ping/KeepAlive promptly.
-            if _ws is None:
+            with self._ws_lock:
+                if _ws is not None and (self._ws is not _ws or self._ws_generation != _generation):
+                    return False
                 self._last_heartbeat_at = 0
-            else:
-                with self._ws_lock:
-                    if self._ws is _ws and self._ws_generation == _generation:
-                        self._last_heartbeat_at = 0
             return True
         logger.info(
             f'remote-control websocket message ignored type={message_type_label}'
