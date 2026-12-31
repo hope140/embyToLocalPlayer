@@ -1479,14 +1479,18 @@ class RemoteControlClient:
                 if ws is not None:
                     try:
                         message = self._recv_ws(ws, generation)
-                        if (
-                            message is not None
+                        received = (
+                            bool(message)
                             and not self._stop_event.is_set()
                             and self._connection_is_current(ws, generation)
-                        ):
+                        )
+                        if received:
                             self._enqueue_ws_message(message, ws, generation)
                         self._heartbeat(ws, self._clock(), generation)
                         self.realtime_sync.on_ws_tick(ws=ws, generation=generation)
+                        if received:
+                            # Drain application bursts without a 50 ms delay per notification.
+                            continue
                     except Exception as exc:
                         self._log_disconnect(exc, ws, generation)
                         self._schedule_reconnect(ws, generation)

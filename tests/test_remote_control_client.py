@@ -1204,6 +1204,66 @@ class RemoteControlClientTests(unittest.TestCase):
             self.client._enqueue_ws_message({'MessageType': 'PRIVATE'}, self.ws, 1)
             self.assertNotIn('PRIVATE', str(log.mock_calls))
 
+    def test_receive_loop_drains_notifications_and_still_ticks_on_each_frame(self):
+        self.queue_connection()
+        self.client._clock = lambda: 150.
+        busy = [('text', '{"MessageType":"Sessions"}')] * 150 + [
+            ('text', '{"MessageType":"ForceKeepAlive"}'),
+            ('binary', b'{"MessageType":"Playstate","Data":{"Command":"Pause"}}'),
+        ]
+        idle = [('ping', b'request'), ('pong', b'reply'), ('text', ''), ('binary', b''), {}, None, socket.timeout()]
+        frames = busy + idle
+        reads, waits, pings = [], [], []
+
+        def receive(control_frame=False):
+            frame = frames[len(reads)]
+            reads.append(frame)
+            if isinstance(frame, Exception):
+                self.client._stop_event.set()
+                raise frame
+            return frame
+
+        def wait(delay):
+            waits.append((len(reads), delay))
+            # Bound the test even if a regression leaves the socket in backoff.
+            if len(waits) > len(frames):
+                self.client._stop_event.set()
+
+        self.ws.recv_data = receive
+        self.ws.ping = lambda payload: pings.append(len(reads))
+        with mock.patch.object(self.client, '_connect_ws', return_value=self.ws), \
+                mock.patch.object(self.client, '_close_ws'), \
+                mock.patch.object(self.client._stop_event, 'wait', side_effect=wait), \
+                mock.patch.object(self.client, '_heartbeat', wraps=self.client._heartbeat) as heartbeat, \
+                mock.patch.object(self.client.realtime_sync, 'on_ws_tick') as tick:
+            self.client._run()
+        self.assertEqual([(i, .05) for i in range(len(busy) + 1, len(frames) + 1)], waits)
+        self.assertEqual([len(busy) - 1], pings)
+        self.assertEqual(len(frames), heartbeat.call_count)
+        self.assertEqual(len(frames), tick.call_count)
+        self.assertEqual(1, self.client._command_queue.qsize())
+        self.assertTrue(self.consume_one())
+        self.assertTrue(self.player.paused)
+
+    def test_receive_failure_and_reconnect_backoff_keep_their_waits(self):
+        self.queue_connection()
+        self.client._clock = lambda: 150.
+        self.ws.recv = mock.Mock(side_effect=ConnectionResetError())
+        waits = []
+
+        def wait(delay):
+            waits.append(delay)
+            if len(waits) == 2:
+                self.client._stop_event.set()
+
+        with mock.patch.object(self.client, '_connect_ws', return_value=self.ws) as connect, \
+                mock.patch.object(self.client._stop_event, 'wait', side_effect=wait):
+            self.client._run()
+        self.assertEqual([.05, .05], waits)
+        connect.assert_called_once()
+        self.assertTrue(self.ws.closed)
+        self.assertEqual(151., self.client._next_connect_at)
+
     def test_worker_does_not_decode_received_envelopes_a_second_time(self):
         self.queue_connection()
         seek = json.dumps({'messagetype': 'PlayState', 'data': json.dumps({
