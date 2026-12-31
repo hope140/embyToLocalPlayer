@@ -756,20 +756,33 @@ class RemoteControlClient:
                     total_sec=int(src.get('RunTimeTicks') or 0) // 10**7 or 86400,
                     start_sec=0, order=len(self.episodes_by_title), chapters=[], sub_file=None)
 
-    def _queue_switch_episode(self, ep):
+    def _queue_switch_episode(self, ep, *, valid=None):
         """Map the actual mpv window, which may cover only part of the season."""
+        from utils.data_parser import prepare_cd2_episode
         from utils.players import _mpv_path_key, _register_mpv_chapter_data, prepare_subtitle
 
         mpv = self.player
         title = ep['media_title']
+        playlist = mpv.command('get_property', 'playlist')
+        if not isinstance(playlist, list) or not playlist or (valid and not valid()):
+            return None
+        if '_cd2_fallback_url' in ep:
+            # The selected row is a snapshot. Commit the route to this
+            # playback's matching row so revisiting it finds the same entry.
+            row = self.episodes_by_title.get(title)
+            identity = ('play_session_id', 'item_id', 'media_source_id', 'strm_cd2_local_path', '_cd2_fallback_url')
+            if not row or any(row.get(k) != ep.get(k) for k in identity):
+                return None
+            prepare_cd2_episode(row)
+            ep.update(media_path=row['media_path'], use_strm_cd2_url=row['use_strm_cd2_url'])
+            ep.pop('_cd2_fallback_url', None)
         path = ep.get('media_path') or ep.get('stream_url')
         paths = [path, ep.get('redirect_url')]
         if ep.get('is_start_file'):
             paths.append(getattr(mpv, '_etlp_startup_media_path', None))
         keys = {_mpv_path_key(p) for p in paths if p}
         keys.discard(None)
-        playlist = mpv.command('get_property', 'playlist')
-        if not keys or not isinstance(playlist, list) or not playlist:
+        if not keys:
             return None
         titles = list(getattr(mpv, 'mpv_playlist_titles', []) or [])
         hits = [i for i, row in enumerate(playlist) if _mpv_path_key(row.get('filename')) in keys]
@@ -794,6 +807,8 @@ class RemoteControlClient:
                for a in c.get('args', [])):
             cmd.append('-1')
         cmd.append(','.join(options))
+        if valid and not valid():
+            return None
         _register_mpv_chapter_data(mpv, ep, path)
         mpv.command(*cmd)
         rows = mpv.command('get_property', 'playlist')
@@ -830,7 +845,7 @@ class RemoteControlClient:
             with self._report_lock:
                 if not current() or not latest():
                     return False
-                match = self._queue_switch_episode(ep)
+                match = self._queue_switch_episode(ep, valid=lambda: current() and latest())
                 if match is None or not current() or not latest():
                     return False
                 index, path = match

@@ -469,6 +469,26 @@ def subtitle_checker(media_streams, sub_index, mount_disk_mode, log=False):
 
     return sub_index, sub_inner_idx, sub_dict
 
+
+def _strm_transport(media_path, fallback_url, use_local, *, defer=False):
+    if not use_local or not media_path or media_path.startswith(('http://', 'https://')):
+        return media_path, None, False
+    if defer:
+        # Metadata alone must not expose a candidate mount as an mpv path.
+        return '', media_path, False
+    url = maybe_register_strm_cd2_url(media_path, fallback_url=fallback_url)
+    return url or media_path, media_path, bool(url)
+
+
+def prepare_cd2_episode(ep):
+    """Resolve one deferred entry in this playback's private playlist."""
+    if '_cd2_fallback_url' not in ep:
+        return
+    path, _, enabled = _strm_transport(ep['strm_cd2_local_path'], ep['_cd2_fallback_url'], True)
+    ep.update(media_path=path, use_strm_cd2_url=enabled)
+    del ep['_cd2_fallback_url']
+
+
 def parse_received_data_emby(received_data):
     extra_data = received_data['extraData']
     show_version_info(extra_data=extra_data)
@@ -698,15 +718,8 @@ def parse_received_data_emby(received_data):
         else:
             media_path = stream_url
 
-    strm_cd2_local_path = media_path if use_strm_local_path and not media_path.startswith(('http://', 'https://')) else None
-    strm_cd2_url = (
-        maybe_register_strm_cd2_url(
-            strm_cd2_local_path, fallback_url=stream_url)
-        if strm_cd2_local_path else None
-    )
-    use_strm_cd2_url = bool(strm_cd2_url)
-    if strm_cd2_url:
-        media_path = strm_cd2_url
+    media_path, strm_cd2_local_path, use_strm_cd2_url = _strm_transport(
+        media_path, stream_url, use_strm_local_path)
 
     media_streams = [stream for stream in media_source_info.get('MediaStreams') or []
                      if isinstance(stream, dict)]
@@ -821,7 +834,7 @@ def parse_received_data_emby(received_data):
     return result
 
 
-def list_episodes(data: dict):
+def list_episodes(data: dict, *, defer_cd2=False):
     if data.get('server') != 'emby':
         raise ValueError('Expected Emby playback data')
     scheme = data['scheme']
@@ -876,6 +889,12 @@ def list_episodes(data: dict):
     strm_direct = data['strm_direct']
     is_http_direct_strm = data['is_http_direct_strm']
     strm_local_by_file_path = data.get('strm_local_by_file_path', False)
+    if defer_cd2 and not data.get('use_strm_cd2_url'):
+        # Disabled gateways must leave ordinary mounted-file preheating intact.
+        try:
+            defer_cd2 = configs.raw.getboolean('clouddrive2', 'enable', fallback=False)
+        except (TypeError, ValueError):
+            defer_cd2 = False
 
     # Browser-captured episode metadata is a useful fallback on servers that
     # omit fields from their season response.  Only an exact Emby item ID is
@@ -1224,15 +1243,8 @@ def list_episodes(data: dict):
             else:
                 media_path = stream_url
 
-        strm_cd2_local_path = media_path if use_strm_local_path and not media_path.startswith(('http://', 'https://')) else None
-        strm_cd2_url = (
-            maybe_register_strm_cd2_url(
-                strm_cd2_local_path, fallback_url=stream_url)
-            if strm_cd2_local_path else None
-        )
-        use_strm_cd2_url = bool(strm_cd2_url)
-        if strm_cd2_url:
-            media_path = strm_cd2_url
+        media_path, strm_cd2_local_path, use_strm_cd2_url = _strm_transport(
+            media_path, stream_url, use_strm_local_path, defer=defer_cd2)
 
         basename = os.path.basename(file_path)
         index = item.get('IndexNumber', 0)
@@ -1272,6 +1284,11 @@ def list_episodes(data: dict):
         result = data.copy()
         # The startup redirect belongs only to the file that was opened.
         result.pop('redirect_url', None)
+        # Match eager registration: preserve this episode's stream before
+        # stream_redirect and stream_prefix are applied to the playlist.
+        result.pop('_cd2_fallback_url', None)
+        if defer_cd2 and strm_cd2_local_path:
+            result['_cd2_fallback_url'] = stream_url
         # ``data`` describes the first item.  Never let its chapter metadata
         # leak into another episode; each result receives its own normalized
         # values below, including an explicit empty list.

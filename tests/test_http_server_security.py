@@ -424,6 +424,19 @@ class HttpServerRouteTests(unittest.TestCase):
                 http_server.start_play(self._start_play_data())
             self.assertFalse(http_server.player_is_running)
 
+    def test_playlist_request_defers_gateway_registration_with_original_disk_settings(self):
+        data = dict(self._start_play_data(), mount_disk_mode=True, use_strm_cd2_url=True)
+        manager = mock.Mock(player_kwargs={'mpv': object()})
+        with mock.patch.object(http_server, 'list_episodes', return_value=[data]) as fetch, \
+                mock.patch.object(http_server, 'get_player_cmd', return_value=['mpv.exe', 'movie.mkv']), \
+                mock.patch.object(http_server, 'PlayerManager', return_value=manager), \
+                mock.patch.object(http_server.configs, 'check_str_match', return_value=True):
+            http_server.start_play(data)
+        fetch.assert_called_once_with(data, defer_cd2=True)
+        self.assertTrue(data['mount_disk_mode'])
+        self.assertFalse(manager.start_player.call_args.kwargs['mount_disk_mode'])
+        manager.playlist_add.assert_called_once_with(eps_data=[data])
+
     def test_single_playback_finishes_once_without_requesting_a_playlist(self):
         data = self._start_play_data()
         data.update(server='emby', scheme='https', total_sec=3000,

@@ -67,8 +67,9 @@ class BaseManager(BaseInit):
             # source. Do not warm them at the expense of the next episode.
             next((ep for ep in rows if ep.get('is_start_file')), None)
             next_paths = [ep['media_path'] for ep in rows
-                          if ep.get('use_strm_local_path') and ep.get('media_path')]
-            preheat_local_media_paths(next_paths)
+                          if ep.get('use_strm_local_path') and ep.get('media_path') and not ep.get('use_strm_cd2_url')]
+            if next_paths:
+                preheat_local_media_paths(next_paths)
 
     def update_playlist_time_loop(self):
         try:

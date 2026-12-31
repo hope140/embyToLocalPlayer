@@ -10,7 +10,7 @@ import urllib.parse
 from numbers import Real
 
 from utils.configs import configs, MyLogger
-from utils.data_parser import list_episodes
+from utils.data_parser import list_episodes, prepare_cd2_episode
 from utils.net_tools import ETLP_USER_AGENT, cache_sub_file
 from utils.python_mpv_jsonipc import MPV, MPVError
 from utils.tools import activate_window_by_pid, is_mpvnet
@@ -40,7 +40,7 @@ _IPC_BLOCKED_KEYS = frozenset(_ipc_key_name(key) for key in (
     'play_session_id', 'item_id',
     'media_source_id', 'device_id', 'user_id', 'stream_url', 'sub_file',
     'file_path', 'media_path', 'source_path', 'strm_cd2_local_path',
-    'mpv_cmd', 'options', 'command', 'cmd', 'url', 'uri', 'path',
+    '_cd2_fallback_url', 'mpv_cmd', 'options', 'command', 'cmd', 'url', 'uri', 'path',
 ))
 _IPC_SENSITIVE_QUERY_KEYS = frozenset(_ipc_key_name(key) for key in (
     'api_key', 'token', 'access_token', 'refresh_token', 'x-emby-token',
@@ -719,7 +719,7 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     if not mpv:
         logger.error('mpv not found skip playlist_add_mpv')
         return {}
-    rows = list_episodes(data) if eps_data is None else eps_data
+    rows = list_episodes(data, defer_cd2=True) if eps_data is None else eps_data
     episodes, cur_index = _mpv_queue(data, rows or [data])
     _ensure_mpv_chapter_listener(mpv)
     # ``data`` is the parser result used to launch mpv.  Register it first so
@@ -787,7 +787,18 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
     playlist_data = {ep['media_title']: ep for ep in episodes}
     pre_list = episodes[max(0, cur_index - limit):cur_index] if new_loadfile_cmd else []
     suf_list = episodes[cur_index:cur_index + max(1, limit)]
-    has_playlist_entries = bool(pre_list or len(suf_list) > 1)
+    # The full season remains selectable, but only this mpv window needs
+    # gateway entries. Reuse the exact address already opened for startup.
+    startup_path = getattr(mpv, '_etlp_startup_media_path', None) or data.get('media_path')
+    ordered = pre_list + suf_list
+    for ep in ordered:
+        if ep['is_start_file'] and startup_path and '_cd2_fallback_url' in ep:
+            ep['media_path'] = startup_path
+            ep['use_strm_cd2_url'] = bool(data.get('use_strm_cd2_url') and data.get('media_path') == startup_path)
+            del ep['_cd2_fallback_url']
+        else:
+            prepare_cd2_episode(ep)
+    has_playlist_entries = len(ordered) > 1
     # Until the inserts have finished mpv position 0 is the startup file,
     # not necessarily the first entry of the final queue.
     mpv.mpv_playlist_titles = [data['media_title']]
@@ -808,7 +819,6 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
             pre_thread.start()
             suf_thread.join()
             pre_thread.join()
-            ordered = pre_list + suf_list
             if all(ep['is_start_file'] or ep.get('mpv_cmd') for ep in ordered):
                 mpv.mpv_playlist_titles = [ep['media_title'] for ep in ordered]
                 mpv._etlp_positions_ready = True

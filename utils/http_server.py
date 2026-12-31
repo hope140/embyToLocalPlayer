@@ -853,7 +853,7 @@ def start_play(data, playback_lease=None, executable=None):
         use_playlist = configs.check_str_match(
             _str=data['netloc'], section='playlist', option='enable_host', fallback=True)
         if use_playlist:
-            eps_data_thread = ThreadWithReturnValue(target=list_episodes, args=(data,))
+            eps_data_thread = ThreadWithReturnValue(target=list_episodes, args=(data,), kwargs={'defer_cd2': True})
             eps_data_thread.start()
         manager = PlayerManager(data=player_data)
         manager.start_player(cmd=cmd, sub_file=data['sub_file'], media_title=data['media_title'],

@@ -1569,6 +1569,53 @@ class RemoteControlClientTests(unittest.TestCase):
         self.assertEqual(loads[0][1:4], ('target.mkv', 'append', '-1'))
         self.assertEqual(self.player.mpv_playlist_titles, ['first', 'other', 'match'])
 
+    def _deferred_switch(self):
+        message = self._switch_fixture(append=True)
+        row = self.client.episodes_by_title['match']
+        row.update(media_path='', stream_url='https://rewritten.test/2', play_session_id='session',
+                   use_strm_local_path=True, strm_cd2_local_path='X:/mapped/2.mkv',
+                   _cd2_fallback_url='https://origin.test/2', use_strm_cd2_url=False)
+        return message, row
+
+    def test_remote_switch_registers_selected_deferred_source_only_once(self):
+        message, row = self._deferred_switch()
+        target = 'http://127.0.0.1:58000/cd2/selected'
+        with mock.patch('utils.data_parser.maybe_register_strm_cd2_url', return_value=target) as register:
+            self.assertIsNone(self.client._resolve_switch_episode('2', ''))
+            register.assert_not_called()
+            self.assertTrue(self.client.handle_message(message))
+            self.assertEqual((target, True), (row['media_path'], row['use_strm_cd2_url']))
+            self.assertEqual('other.mkv', self.client.episodes_by_title['other']['media_path'])
+            again = self.client._resolve_switch_episode('2', 's2')
+            self.assertEqual((2, target), self.client._queue_switch_episode(again))
+            register.assert_called_once_with('X:/mapped/2.mkv', fallback_url='https://origin.test/2')
+        self.assertEqual([target], [cmd[1] for cmd in self.player.commands if cmd[0] == 'loadfile'])
+        self.assertEqual(('2', 's2'), (self.api.item_id, self.api.media_source_id))
+
+    def test_late_or_replaced_deferred_selection_never_registers_or_appends(self):
+        for change in ('superseded', 'source', 'playback'):
+            with self.subTest(change=change):
+                self._deferred_switch()
+                original = self.player.command
+                active = [True]
+
+                def read(*args):
+                    if args == ('get_property', 'playlist'):
+                        if change == 'superseded':
+                            active[0] = False
+                        else:
+                            field = 'media_source_id' if change == 'source' else 'play_session_id'
+                            self.client.episodes_by_title['match'][field] = 'different'
+                    return original(*args)
+
+                with mock.patch.object(self.player, 'command', side_effect=read), \
+                        mock.patch('utils.data_parser.maybe_register_strm_cd2_url') as register:
+                    self.assertFalse(self.client._handle_remote_switch_item(
+                        item_id='2', media_source_id='s2', start_position_ms=0, is_paused=True,
+                        valid=lambda: True, latest=lambda: active[0]))
+                    register.assert_not_called()
+                self.assertFalse(any(cmd[0] == 'loadfile' for cmd in self.player.commands))
+
     def test_switch_resolves_requested_source_only_and_preserves_server_prefix(self):
         from urllib.parse import parse_qs, urlsplit
 

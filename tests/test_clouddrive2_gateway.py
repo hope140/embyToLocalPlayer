@@ -4,12 +4,16 @@ import tempfile
 import threading
 import unittest
 from configparser import ConfigParser
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest import mock
 
 import utils.clouddrive2_gateway as gateway_module
 import utils.data_parser as data_parser
 import utils.http_server as http_server
+import utils.player_manager as player_manager
+import utils.players as players
+from tests.test_players import _PlaylistFakeMpv
 
 
 class _FakeHandler:
@@ -715,6 +719,110 @@ class StrmContentParseTests(unittest.TestCase):
         self.assertIn(('Content-Length', '3'), handler.headers_sent)
 
 class DataParserGatewayTests(unittest.TestCase):
+    @contextmanager
+    def mapped_season(self, count, start=1, *, modern=True, enabled=True, unmapped=()):
+        items = []
+        for n in range(1, count + 1):
+            source = dict(Id=f's{n}', ItemId=f'i{n}', Path=f'/library/E{n}.mkv', Container='strm',
+                          MediaStreams=[], RunTimeTicks=3600 * 10**7)
+            items.append(dict(Id=f'i{n}', Name=f'E{n}', Type='Episode', ParentIndexNumber=1,
+                              IndexNumber=n, SeriesName='Show', SeriesId='series', SeasonId='season',
+                              Path=f'/library/E{n}.strm', MediaSources=[source]))
+        gateway = gateway_module.CloudDrive2Gateway()
+        gateway.configure('http://127.0.0.1:58000')
+        client = gateway_module.CloudDrive2Client('http://127.0.0.1:19798', 'fixture', path_map='X:/mapped=/mapped')
+        raw = ConfigParser()
+        raw.read_dict({'clouddrive2': {'enable': str(enabled)}, 'dev': {
+            'pretty_title': 'no', 'stream_redirect': 'https://emby.test, https://rewritten.test'}})
+
+        def translate(path):
+            root = 'X:/other' if path in unmapped else 'X:/mapped'
+            return path.replace('/library', root)
+
+        selected = items[start - 1]
+        local = translate(selected['MediaSources'][0]['Path'])
+        original = f'https://emby.test/start-{start}'
+        with mock.patch.object(gateway_module, 'gateway', gateway), \
+                mock.patch.object(gateway, '_client_from_config', return_value=client if enabled else None), \
+                mock.patch.object(data_parser.configs, 'raw', raw), \
+                mock.patch.object(data_parser, 'requests_urllib', return_value={'Items': items}), \
+                mock.patch.object(data_parser, 'match_version_range', return_value=True), \
+                mock.patch.object(data_parser, 'translate_path_by_ini', side_effect=translate), \
+                mock.patch.object(players, '_wait_for_mpv_playback_start', return_value=True):
+            startup = gateway.maybe_register(local, fallback_url=original)
+            data = dict(server='emby', scheme='https', netloc='emby.test', api_key='fixture', user_id='user',
+                        device_id='device', play_session_id='session', mount_disk_mode=True, headers={},
+                        main_ep_info=selected, episodes_info=[selected], server_version='4.10.0.40',
+                        basename=f'E{start}.strm', is_strm=True, is_http_source=False, strm_direct=False,
+                        is_http_direct_strm=False, strm_local_by_file_path=True, item_id=selected['Id'],
+                        media_source_id=f's{start}', file_path=selected['Path'], media_title='Start',
+                        media_path=startup or local, stream_url=original, use_strm_cd2_url=bool(startup),
+                        use_strm_local_path=True, strm_cd2_local_path=local, sub_file=None)
+            mpv = _PlaylistFakeMpv(data['media_path'], supports_index=modern)
+            mpv._etlp_startup_media_path = data['media_path']
+            yield data, mpv, gateway
+
+    def test_only_real_mpv_window_uses_gateway_slots_even_in_long_seasons(self):
+        for size, start, limit, modern, expected in (
+                (520, 1, 10, True, range(1, 11)), (1100, 7, 10, True, range(1, 17)),
+                (32, 12, 0, True, [12]), (32, 12, 3, True, range(9, 15)),
+                (32, 12, 3, False, range(12, 15))):
+            with self.subTest(size=size, start=start, limit=limit, modern=modern), \
+                    self.mapped_season(size, start, modern=modern) as (data, mpv, gateway):
+                playlist = players.playlist_add_mpv(mpv, data, limit=limit)
+                self.assertTrue(mpv.playlist_done.wait(2))
+                self.assertEqual([f'i{n}' for n in range(1, size + 1)], [ep['item_id'] for ep in playlist.values()])
+                self.assertEqual(len(expected), len(gateway._entries))
+                self.assertEqual(data['media_path'], playlist['Start']['media_path'])
+                self.assertEqual(len(expected) - 1, len(mpv.load_calls))
+                self.assertEqual(len(expected), len(mpv.mpv_playlist_titles))
+                for n, title in zip(expected, mpv.mpv_playlist_titles):
+                    ep = playlist[title]
+                    self.assertEqual(f's{n}', ep['media_source_id'])
+                    self.assertTrue(ep['use_strm_cd2_url'])
+                    entry = gateway.pop_entry(ep['media_path'].rsplit('/', 1)[1])
+                    self.assertIsNotNone(entry)
+                    self.assertEqual(f'X:/mapped/E{n}.mkv', entry.local_path)
+                    if n != start:
+                        self.assertEqual(ep['media_path'], ep['mpv_cmd'][1])
+                        self.assertTrue(ep['stream_url'].startswith('https://rewritten.test/'))
+                        self.assertTrue(entry.fallback_url.startswith(f'https://emby.test/emby/videos/i{n}/'))
+
+    def test_only_actual_local_fallbacks_are_preheated(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled), self.mapped_season(
+                    14, enabled=enabled, unmapped=('/library/E2.mkv',)) as (data, mpv, gateway), \
+                    mock.patch.object(player_manager, 'preheat_local_media_paths') as warm:
+                manager = player_manager.BaseManager(data)
+                manager.player_kwargs = {'mpv': mpv}
+                manager.playlist_add()
+                self.assertTrue(mpv.playlist_done.wait(2))
+                paths = warm.call_args.args[0]
+                self.assertEqual('X:/other/E2.mkv', paths[0])
+                self.assertEqual(1 if enabled else 13, len(paths))
+                self.assertEqual('X:/other/E2.mkv', mpv.load_calls[0][0])
+                self.assertEqual(9 if enabled else 0, len(gateway._entries))
+
+    def test_gateway_only_window_never_preheats_mounts_or_sends_fallbacks_to_ipc(self):
+        with self.mapped_season(12) as (data, mpv, gateway), \
+                mock.patch.object(player_manager, 'preheat_local_media_paths') as warm:
+            data_parser.configs.raw.set('dev', 'mpv_ipc_playlist_data', 'yes')
+            mpv.command = mock.Mock(wraps=mpv.command)
+            manager = player_manager.BaseManager(data)
+            manager.player_kwargs = {'mpv': mpv}
+            manager.playlist_add()
+            self.assertTrue(mpv.playlist_done.wait(2))
+            warm.assert_not_called()
+            self.assertEqual(10, len(gateway._entries))
+            last = list(manager.playlist_data.values())[-1]
+            self.assertIn('api_key=fixture', last['_cd2_fallback_url'])
+            self.assertFalse(last['media_path'])
+            reports = [c.args[2] for c in mpv.command.call_args_list
+                       if c.args[:2] == ('script-message', 'etlp-playlist-data')]
+            self.assertEqual(1, len(reports))
+            for private in ('_cd2_fallback_url', 'fixture', '/cd2/', 'X:/mapped', 'emby.test', 'rewritten.test'):
+                self.assertNotIn(private, reports[0])
+
     @staticmethod
     def _strm_source(source_id, source_path, name):
         return {
