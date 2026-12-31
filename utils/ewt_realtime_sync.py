@@ -146,6 +146,7 @@ class _Operation:
     kind: str
     value: float
     deadline: float
+    start_seq: int
 
     def observed(self, s, offset):
         if self.kind == 'pause':
@@ -295,9 +296,11 @@ class EwtRealtimeSyncClient:
                     payload['reason'] = b.failure
             return self._out(MSG_REPORT, payload, b)
 
-    def _intent(self, b, action, **fields):
+    def _intent(self, b, action, *, expected_goal=None, **fields):
         with self._lock:
             if self._binding is not b or not b.target:
+                return False
+            if expected_goal is not None and b.target is not expected_goal:
                 return False
             fields.setdefault('playbackId', self._playback)
             data = dict(action=action, baseRev=b.target.rev, mediaRev=b.target.media_rev, **fields)
@@ -448,6 +451,10 @@ class EwtRealtimeSyncClient:
         return (self._binding is b and self._clock() < b.expires and
                 (goal is None or (b.target is goal and b.accepted >= b.pending_intent)))
 
+    def _current_sample(self, b, goal, playback, s):
+        return (self._current(b, goal) and playback == self._playback and
+                (not s.seq or s.seq >= self._sample_seq))
+
     def _sample(self, raw, now):
         s = _Sample.read(raw, now)
         if not s or (self._media_matches and not self._media_matches(raw)):
@@ -550,7 +557,11 @@ class EwtRealtimeSyncClient:
                 if pending or buffer_change:
                     self._dirty.set()
                 if pending and not (buffer_change and goal.buffer_hold):
-                    return False
+                    # A pause reported during a local seek can be toggled
+                    # again before either the seek or its acknowledgement.
+                    if not (goal.rev == b.applied and b.operation and
+                            b.pending_intent > b.operation.start_seq and prev and prev.paused != s.paused):
+                        return False
             if buffer_change:
                 return self._report(b)
             return self._local_change(b, goal, prev, s)
@@ -676,9 +687,12 @@ class EwtRealtimeSyncClient:
         operations = ('seek', 'pause', 'speed')
         pending = b.operation
         if pending:
-            if not pending.observed(s, b.offset):
-                if self._clock() >= pending.deadline:
-                    return self._fail(b, goal, pending.kind + '_timeout')
+            observed = pending.observed(s, b.offset)
+            if not observed and self._clock() >= pending.deadline:
+                return self._fail(b, goal, pending.kind + '_timeout')
+            if pending.goal is goal and goal.rev == b.applied:
+                return self._observe_drift_seek(b, goal, playback, s, observed)
+            if not observed:
                 return self._progress(b, goal, s, 'seeking')
             b.operation = None
             if pending.goal is goal:
@@ -720,12 +734,29 @@ class EwtRealtimeSyncClient:
             b.previous_drift = 0
         return self._report(b)
 
+    def _observe_drift_seek(self, b, goal, playback, s, landed):
+        # A seek on an already applied target only owns the position. It
+        # started while playing, even if the reporter has since sampled pause.
+        phase = 'ready' if landed else 'seeking'
+        with self._writer:
+            with self._lock:
+                if not self._current_sample(b, goal, playback, s):
+                    return False
+                pause = s.paused and b.pending_intent <= b.operation.start_seq
+                if landed:
+                    b.operation = None
+                if pause:
+                    b.sample, b.phase = s, phase
+                    b.held_playback = ''
+            if pause:
+                return self._intent(b, 'pause', expected_goal=goal)
+            return self._progress(b, goal, s, phase)
+
     def _write(self, b, goal, playback, s, kind, value):
         with self._lock:
-            if (not self._current(b, goal) or playback != self._playback
-                    or (s.seq and s.seq < self._sample_seq)):
+            if not self._current_sample(b, goal, playback, s):
                 return False
-            b.operation = _Operation(goal, kind, value, self._clock() + MAX_SEEK)
+            b.operation = _Operation(goal, kind, value, self._clock() + MAX_SEEK, b.seq)
         if kind == 'seek':
             ok = mpv_seek(self._player, value / 1000, exact=True)
         elif kind == 'pause':
@@ -789,7 +820,7 @@ class EwtRealtimeSyncClient:
         if action != 'seek' or previous * drift <= 0 or s.at - b.last_drift_seek < DRIFT_COOLDOWN:
             return True
         fresh = self._read(b, goal)
-        if not fresh or self._local_change(b, goal, s, fresh):
+        if not fresh or fresh.buffering or self._local_change(b, goal, s, fresh):
             return False
         with self._lock:
             if not self._current(b, goal):

@@ -514,6 +514,105 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.client.pump()
         self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
 
+    def start_drift_seek(self):
+        self.bind(paused=False)
+        for _ in range(2):
+            self.observe(2.5)  # playback stalls while the room advances to 125 s
+            self.target(Intent='play')
+        self.assertEqual('seeking', self.body['phase'])
+
+    def test_drift_landing_keeps_pause_already_sampled_by_reporter(self):
+        self.start_drift_seek()
+        self.observe(paused=True)
+        self.client.pump()
+        self.observe()
+        self.target(Intent='play')  # old target before the room accepts the pause
+        self.assertEqual(['pause'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual([('seek', (125., 'absolute+exact'))], self.mpv.commands)
+
+    def test_drift_landing_keeps_pause_seen_first_by_worker(self):
+        self.start_drift_seek()
+        self.mpv.paused = True
+        self.target(Intent='play')
+        self.observe()
+        self.assertEqual(['pause'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+        self.assertTrue(self.mpv.paused)
+        self.client.handle_message(MSG_REVOKE, WIRE['revoke'])
+        self.assertTrue(self.mpv.paused)
+
+    def test_pause_while_drift_seek_is_still_in_flight_does_not_echo_landing(self):
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', return_value=True) as seek:
+            self.start_drift_seek()
+            self.observe(paused=True)
+            self.client.pump()
+            self.assertEqual('pause', self.body.get('action'))
+            self.target(Rev=2, Intent='pause', AnchorMs=125200, AcceptedSeq=self.body['seq'])
+            self.observe(.2, position=125)
+            self.client.pump()
+            seek.assert_called_once()
+        self.assertEqual(2, self.body['appliedRev'])
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual(['pause'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+
+    def test_resume_during_slow_drift_seek_survives_late_pause_acceptance(self):
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', return_value=True) as seek:
+            self.start_drift_seek()
+            self.observe(paused=True)
+            self.client.pump()
+            pause = self.body['seq']
+            self.observe(paused=False)
+            self.assertEqual(['pause', 'play'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+            play = self.body['seq']
+            self.target(Rev=2, Intent='pause', AnchorMs=125200, AcceptedSeq=pause)
+            self.observe(.1, position=125.5)
+            self.client.pump()
+            self.target(Rev=3, Intent='play', AcceptedSeq=play)
+            seek.assert_called_once()
+        self.assertFalse(self.mpv.paused)
+        self.assertEqual(3, self.body['appliedRev'])
+        self.assertFalse(self.mpv.commands)
+
+    def test_revoke_during_drift_confirmation_discards_pending_pause(self):
+        self.start_drift_seek()
+        self.observe(paused=True)
+
+        def revoke():
+            self.client.offer_message(MSG_REVOKE, WIRE['revoke'])
+            return self.mpv.snapshot()
+
+        self.snapshot.side_effect = revoke
+        self.client.pump()
+        self.assertEqual('idle', self.client.mode)
+        self.assertTrue(self.mpv.paused)
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
+    def test_new_pause_target_supersedes_pending_drift_observation(self):
+        self.start_drift_seek()
+        self.observe(paused=True)
+        self.target(Rev=2, Intent='pause', AnchorMs=125000)
+        self.assertEqual(2, self.body['appliedRev'])
+        self.assertTrue(self.mpv.paused)
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
+    def test_media_change_during_drift_seek_cannot_infer_pause(self):
+        self.start_drift_seek()
+        self.mpv.paused = True
+        self.mpv.media_title = 'ep2.mkv'
+        self.target(Intent='play')
+        self.assertTrue(self.mpv.paused)
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
+    def test_cache_wait_on_final_sample_cancels_drift_seek(self):
+        self.bind(paused=False)
+        self.observe(2.5)
+        self.target(Intent='play')
+        self.observe(2.5)
+        self.snapshot.side_effect = [self.mpv.snapshot(), dict(self.mpv.snapshot(), is_buffering=True)]
+        self.target(Intent='play')
+        self.assertEqual([], self.mpv.commands)
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
     def test_delayed_sample_with_stalled_or_slow_progress_is_not_a_seek(self):
         self.bind(paused=False)
         self.observe(2.5, position=120.)
