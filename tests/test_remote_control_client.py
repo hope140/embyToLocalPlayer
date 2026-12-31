@@ -355,6 +355,20 @@ class EmbySessionApiTests(unittest.TestCase):
         self.assertEqual(requests, [])
 
 
+def _bind_realtime(client, primary):
+    sync = client.realtime_sync
+    sync.handle_message('WatchTogetherV2Invite', {
+        'Version': 2, 'Mode': 'bind', 'IsPrimary': primary, 'RoomId': 'r', 'InviteId': 'i',
+    })
+    sample = client._snapshot()
+    sync.handle_message('WatchTogetherV2Target', {
+        'Version': 2, 'InviteId': 'i', 'RoomId': 'r', 'Epoch': 'g', 'Rev': 1, 'MediaRev': 1,
+        'ItemId': client.session_api.item_id, 'MediaSourceId': client.session_api.media_source_id,
+        'IsPrimary': primary, 'Intent': 'pause' if sample['is_paused'] else 'play',
+        'AnchorMs': round(sample['position_sec'] * 1000), 'AnchorServerMs': 0,
+    })
+
+
 class RemoteControlClientTests(unittest.TestCase):
     def setUp(self):
         self.player = FakePlayer()
@@ -1171,10 +1185,8 @@ class RemoteControlClientTests(unittest.TestCase):
     def _start_realtime(self, primary):
         self.client._ws = self.ws
         self.client._ws_generation = 1
-        self.client.realtime_sync.on_ws_connected(generation=1)
-        self.client.handle_message({'MessageType': 'WatchTogetherSyncWelcome', 'Data': {
-            'Accepted': True, 'IsPrimary': primary, 'Mode': 'realtime', 'RoomId': 'r',
-        }})
+        self.client.realtime_sync.on_ws_connected(ws=self.ws, generation=1)
+        _bind_realtime(self.client, primary)
         self.ws.sent.clear()
 
     def test_switch_announces_paused_position_even_if_http_needs_retry(self):
@@ -1186,16 +1198,16 @@ class RemoteControlClientTests(unittest.TestCase):
             self.assertFalse(self.client.publish_snapshot(snap))
         self.assertTrue(self.client.publish_snapshot(snap))
         self.assertEqual(len(self.ws.sent), 1)
-        self.assertEqual(self.ws.sent[0]['MessageType'], 'WatchTogetherSyncSwitchItem')
+        self.assertEqual(self.ws.sent[0]['MessageType'], 'WatchTogetherV2Intent')
         data = json.loads(self.ws.sent[0]['Data'])
-        self.assertEqual((data['itemId'], data['mediaSourceId'], data['startPositionMs'], data['isPaused']),
-                         ('2', 'src-2', 52000, True))
+        self.assertEqual((data['action'], data['itemId'], data['mediaSourceId'], data['positionMs'], data['paused']),
+                         ('select', '2', 'src-2', 52000, True))
         self.assertEqual(self.api.reports[-1][0], 'playing')
 
     def test_realtime_local_snapshot_emits_before_synchronous_http_progress(self):
         self._start_realtime(True)
-        self.client.publish_snapshot({'position_sec': 10.0, 'is_paused': False, 'media_title': 'ep'})
-        self.client.publish_snapshot({'position_sec': 10.2, 'is_paused': False, 'media_title': 'ep'}, now=1.2)
+        self.client.publish_snapshot({'position_sec': 10.0, 'is_paused': False, 'media_title': self.player.media_title})
+        self.client.publish_snapshot({'position_sec': 10.2, 'is_paused': False, 'media_title': self.player.media_title}, now=1.2)
         self.ws.sent.clear()
         order = []
 
@@ -1212,7 +1224,7 @@ class RemoteControlClientTests(unittest.TestCase):
 
         self.ws.send = record_ws
         self.api.report_progress = record_http
-        self.client.publish_snapshot({'position_sec': 80.0, 'is_paused': False, 'media_title': 'ep'}, now=1.4)
+        self.client.publish_snapshot({'position_sec': 80.0, 'is_paused': False, 'media_title': self.player.media_title}, now=1.4)
         self.assertEqual(order, ['ws', 'http'])
 
     def _switch_fixture(self, *, append=False, loaded=True):
@@ -1246,17 +1258,20 @@ class RemoteControlClientTests(unittest.TestCase):
 
         self.player.command = command
         self._start_realtime(False)
-        return {'MessageType': 'WatchTogetherSyncSwitchItem', 'Data': {
-            'RoomId': 'r', 'ItemId': '2', 'MediaSourceId': 's2', 'StartPositionMs': 52000, 'IsPaused': True,
+        return {'MessageType': 'WatchTogetherV2Target', 'Data': {
+            'Version': 2, 'InviteId': 'i', 'Epoch': 'g', 'RoomId': 'r', 'Rev': 2, 'MediaRev': 2,
+            'ItemId': '2', 'MediaSourceId': 's2', 'AnchorMs': 52000, 'AnchorServerMs': 0,
+            'Intent': 'pause', 'Hold': 'loading', 'IsPrimary': False,
         }}
 
     def test_remote_switch_exact_source_keeps_queue_and_confirms_loaded_state(self):
         self.assertTrue(self.client.handle_message(self._switch_fixture()))
         self.assertIn(('set_property', 'playlist-pos', 2), self.player.commands)
         self.assertFalse(any(c[0] == 'loadfile' for c in self.player.commands))
-        self.assertEqual(self.ws.sent[-1]['MessageType'], 'WatchTogetherSyncHello')
-        hello = json.loads(self.ws.sent[-1]['Data'])
-        self.assertEqual((hello['mediaSourceId'], hello['positionMs'], hello['isPaused']), ('s2', 52000, True))
+        self.assertEqual(self.ws.sent[-1]['MessageType'], 'WatchTogetherV2Report')
+        report = json.loads(self.ws.sent[-1]['Data'])
+        self.assertEqual((report['mediaSourceId'], report['positionMs'], report['paused'], report['appliedRev']),
+                         ('s2', 52000, True, 2))
         self.assertTrue(self.client._report_snapshot())
         self.assertEqual((self.api.item_id, self.api.media_source_id), ('2', 's2'))
         self.assertEqual(self.api.reports[-1][0], 'playing')
@@ -1290,11 +1305,12 @@ class RemoteControlClientTests(unittest.TestCase):
     def test_switch_does_not_announce_unloaded_or_missing_source(self):
         message = self._switch_fixture(loaded=False)
         clock = mock.Mock()
-        clock.monotonic.side_effect = [100, 101, 111]
+        clock.monotonic.side_effect = [100, 101, 126]
         with mock.patch('utils.remote_control_client.time', clock):
             self.assertFalse(self.client.handle_message(message))
         self.assertEqual(self.api.item_id, 'item-1')
-        self.assertFalse(any(f['MessageType'] == 'WatchTogetherSyncHello' for f in self.ws.sent))
+        self.assertFalse(any(json.loads(f['Data']).get('itemId') == '2' for f in self.ws.sent))
+        self.assertEqual(json.loads(self.ws.sent[-1]['Data'])['phase'], 'failed')
         self.assertIsNone(self.client._resolve_switch_episode('2', 'unavailable'))
 
     def test_media_title_change_switches_reported_item(self):
@@ -1613,10 +1629,7 @@ class RemoteControlClientTests(unittest.TestCase):
             now=now[0],
         )
         client.realtime_sync.on_ws_connected(generation=1)
-        client.realtime_sync.handle_message('WatchTogetherSyncWelcome', {
-            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r1',
-            'IsPrimary': True, 'PeerConnected': True, 'State': {'Revision': 5},
-        })
+        _bind_realtime(client, True)
         now[0] += 0.2
         player.position = 1400.2
         client.publish_snapshot(
@@ -1629,16 +1642,10 @@ class RemoteControlClientTests(unittest.TestCase):
         now[0] += 0.2
         player.media_title = 'Ep 2'
         player.position = 0.2
-        client.realtime_sync.handle_message('WatchTogetherSyncPong', {
-            'Seq': 1, 'RoomId': 'r1', 'Mode': 'realtime', 'IsPrimary': True,
-            'ServerSentUtcMs': 1798436000400,
-            'ServerReceivedUtcMs': 1798436000400,
-            'ClientSentUtcMs': 1798436000400,
-            'State': {
-                'ItemId': 'item-ep1', 'RoomId': 'r1', 'Revision': 5,
-                'PositionMs': 1400400, 'IsPaused': False, 'PlaybackRate': 1.0,
-                'ServerUtcMs': 1798436000400,
-            },
+        client.realtime_sync.handle_message('WatchTogetherV2Target', {
+            'Version': 2, 'InviteId': 'i', 'RoomId': 'r', 'Epoch': 'g', 'Rev': 1, 'MediaRev': 1,
+            'ItemId': 'item-ep1', 'IsPrimary': True, 'Intent': 'play',
+            'AnchorMs': 1400000, 'AnchorServerMs': 0, 'ServerSendMs': 400,
         })
         # No bogus Event(seek, item-ep1, 200ms) sent!
         self.assertEqual(sent, [])
@@ -1650,7 +1657,8 @@ class RemoteControlClientTests(unittest.TestCase):
             now=now[0],
         )
         msg_types = [f['MessageType'] for f in sent]
-        self.assertEqual(msg_types, ['WatchTogetherSyncSwitchItem'])
+        self.assertEqual(msg_types, ['WatchTogetherV2Intent'])
+        self.assertEqual(json.loads(sent[-1]['Data'])['action'], 'select')
 
     def test_remote_state_on_switched_ep_empty_title_and_stale_sample_seq(self):
         now = [100.0]
@@ -1674,10 +1682,7 @@ class RemoteControlClientTests(unittest.TestCase):
 
         client.publish_snapshot(client._snapshot(), now=now[0])
         client.realtime_sync.on_ws_connected(generation=1)
-        client.realtime_sync.handle_message('WatchTogetherSyncWelcome', {
-            'Accepted': True, 'Mode': 'realtime', 'RoomId': 'r1',
-            'IsPrimary': True, 'PeerConnected': True, 'State': {'Revision': 5},
-        })
+        _bind_realtime(client, True)
         now[0] += 0.2
         player.position = 20.2
         client.publish_snapshot(client._snapshot(), now=now[0])
@@ -1695,7 +1700,7 @@ class RemoteControlClientTests(unittest.TestCase):
         self.assertFalse(client.realtime_sync.on_local_snapshot(older_snap, now=now[0]))
         event_positions = [
             json.loads(f['Data'])['positionMs']
-            for f in sent if f['MessageType'] == 'WatchTogetherSyncEvent'
+            for f in sent if f['MessageType'] == 'WatchTogetherV2Intent'
         ]
         self.assertEqual(event_positions, [102000])
         sent.clear()
@@ -1710,10 +1715,10 @@ class RemoteControlClientTests(unittest.TestCase):
         # Once on Ep 2 before poll switches episode, remote State for Ep 1 must not seek Ep 2.
         player.media_title = 'Ep 2'
         player.position = 0.2
-        self.assertFalse(client.realtime_sync.handle_message('WatchTogetherSyncState', {
-            'Revision': 6, 'EventId': 'ep1-seek', 'Action': 'seek',
-            'ItemId': 'item-ep1', 'PositionMs': 10000, 'IsPaused': False,
-            'PlaybackRate': 1.0, 'ServerUtcMs': 1798436000400,
+        self.assertFalse(client.realtime_sync.handle_message('WatchTogetherV2Target', {
+            'Version': 2, 'InviteId': 'i', 'RoomId': 'r', 'Epoch': 'g', 'Rev': 2, 'MediaRev': 1,
+            'ItemId': 'item-ep1', 'IsPrimary': True, 'Intent': 'play',
+            'AnchorMs': 10000, 'AnchorServerMs': 0, 'AcceptedSeq': 3,
         }))
         self.assertAlmostEqual(player.position, 0.2, delta=0.05)
         self.assertEqual(sent, [])

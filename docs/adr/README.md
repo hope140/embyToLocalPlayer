@@ -9,6 +9,7 @@
 - [001 发布频道](001-release-channel-separation.md)
 - [002 更新源优先级](002-gitcode-primary-release-source.md)
 - [003 Emby 与 mpv 的播放链路](003-emby-mpv-playback.md)
+- [004 实时同步按最新播放目标执行](004-realtime-target.md)
 
 ## 何时创建
 

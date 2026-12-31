@@ -1,5 +1,11 @@
 # 更新日志
 
+## 2026.12.31-beta（未发布）
+
+- 与 EWT、PC 客户端共同切换到 V2 实时同步。单人观看时只登记连接，双端绑定后才开始同步采样与报告。
+- 连续切集保留最后一个目标。慢定位等待 mpv 确认，临时纠偏与房间倍速分别管理。ETLP 继续使用独立 Emby 会话上报实际播放进度。
+- 浏览器脚本沿用 `2026.12.28`。跨端实播验收待完成。
+
 ## 2026.12.29.1-beta
 
 - 修复 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether) 实时同步在 mpv 连续两次拖动进度时，第一次拖动回执提前解除第二次拖动保护窗口导致进度回跳的问题：改为按最新待确认的 `eventId` 精确匹配 `WatchTogetherSyncAck` 与 `Pong.State.EventId` 后再解除保护。

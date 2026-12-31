@@ -1,0 +1,80 @@
+{
+  "version": 2,
+  "register": {
+    "version": 2,
+    "deviceId": "device-a",
+    "sessionId": "s1",
+    "clientTag": "pc"
+  },
+  "invite": {
+    "Version": 2,
+    "Mode": "bind",
+    "RoomId": "r",
+    "InviteId": "i1",
+    "IsPrimary": false
+  },
+  "target": {
+    "Version": 2,
+    "RoomId": "r",
+    "InviteId": "i1",
+    "Epoch": "epoch1",
+    "Rev": 1,
+    "MediaRev": 1,
+    "ItemId": "ep1",
+    "MediaSourceId": "ms1",
+    "AnchorMs": 120000,
+    "AnchorServerMs": 5000,
+    "Intent": "pause",
+    "BaseRate": 1,
+    "Hold": "",
+    "IsPrimary": false,
+    "Origin": {
+      "Member": "primary",
+      "Seq": 0
+    },
+    "AcceptedSeq": 0,
+    "EchoReportSeq": 1,
+    "ServerReceiveMs": 5000,
+    "ServerSendMs": 5000
+  },
+  "report": {
+    "version": 2,
+    "roomId": "r",
+    "inviteId": "i1",
+    "epoch": "",
+    "seq": 1,
+    "clientSendMs": 9000,
+    "playbackId": "p1",
+    "itemId": "ep1",
+    "mediaSourceId": "ms1",
+    "mediaRev": 0,
+    "receivedRev": 0,
+    "appliedRev": 0,
+    "phase": "ready",
+    "positionMs": 120000,
+    "paused": true,
+    "buffering": false,
+    "baseRate": 1,
+    "canSetRate": true,
+    "sampleAgeMs": 0
+  },
+  "intent": {
+    "version": 2,
+    "roomId": "r",
+    "inviteId": "i1",
+    "epoch": "epoch1",
+    "seq": 3,
+    "baseRev": 1,
+    "mediaRev": 1,
+    "action": "seek",
+    "positionMs": 180000
+  },
+  "revoke": {
+    "Version": 2,
+    "RoomId": "r",
+    "InviteId": "i1",
+    "Epoch": "epoch1",
+    "Reason": "left",
+    "Pause": false
+  }
+}

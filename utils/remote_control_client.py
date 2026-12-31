@@ -799,32 +799,33 @@ class RemoteControlClient:
             mpv.mpv_playlist_titles = titles + [title]
         return index, _mpv_path_key(path)
 
-    def _handle_remote_switch_item(self, *, item_id, media_source_id='', start_position_ms=0, is_paused=False):
+    def _handle_remote_switch_item(self, *, item_id, media_source_id, start_position_ms,
+                                   is_paused, valid, latest):
         """Do not move the HTTP/WS identity until mpv confirms the selected file."""
         from utils.players import _mpv_path_key
 
         ws, generation = self._current_connection()
 
         def current():
-            return not self._stop_event.is_set() and (
+            return valid() and not self._stop_event.is_set() and (
                 not self._transport_state_required or self._connection_is_current(ws, generation))
 
         if not self.player or not current():
             return False
         try:
             ep = self._resolve_switch_episode(item_id, media_source_id)
-            if not ep or not current():
+            if not ep or not current() or not latest():
                 return False
-            deadline = time.monotonic() + 10
+            deadline = time.monotonic() + 25
             while getattr(self.player, '_etlp_positions_ready', True) is False:
                 if not current() or time.monotonic() >= deadline:
                     return False
                 self._stop_event.wait(0.05)
             with self._report_lock:
-                if not current():
+                if not current() or not latest():
                     return False
                 match = self._queue_switch_episode(ep)
-                if match is None or not current():
+                if match is None or not current() or not latest():
                     return False
                 index, path = match
                 self.player.command('set_property', 'playlist-pos', index)
@@ -844,13 +845,18 @@ class RemoteControlClient:
                     if not current():
                         return False
                     delta = abs(snap['position_sec'] - target)
-                    if not applied:
+                    # Finish a load already started, but never apply old target
+                    # properties when a newer revision arrived during the load.
+                    if not latest():
+                        applied = True
+                    elif not applied:
                         if delta > 0.35:
                             self.player.command('seek', target, 'absolute+exact')
-                        if snap['is_paused'] != is_paused and not mpv_set_pause(self.player, is_paused):
+                        if current() and latest() and snap['is_paused'] != is_paused and not mpv_set_pause(self.player, is_paused):
                             return False
                         applied = True
-                    elif delta <= 1.0 and snap['is_paused'] == is_paused:
+                        continue
+                    if current() and (not latest() or (delta <= 1.0 and snap['is_paused'] == is_paused)):
                         source = str(ep.get('media_source_id') or '')
                         if self.session_api.switch_playback_item(item_id=ep['item_id'], media_source_id=source) is False:
                             return False
@@ -861,9 +867,8 @@ class RemoteControlClient:
                         self._last_position = snap['position_sec']
                         self._last_pause = snap['is_paused']
                         self._last_playback_rate = snap.get('playback_rate', 1.0)
-                        self.realtime_sync.media_source_id = source
                         self._report_wakeup.set()
-                        return True
+                        return source or True
         except Exception as exc:
             logger.info(f'remote-control switch failed error_type={type(exc).__name__}')
         return False
@@ -1320,7 +1325,11 @@ class RemoteControlClient:
                 f'type={_message_type_label(message_type)}'
             )
             return False
-        message_type, _ = self._decode_message(raw_message)
+        message_type, data = self._decode_message(raw_message)
+        if is_ewt_realtime_message_type(message_type):
+            # Don't enqueue one slow player command per revision. New Targets
+            # replace the slot even while the worker is opening an episode.
+            return self.realtime_sync.offer_message(message_type, data, ws=ws, generation=generation)
         message_type_label = _message_type_label(message_type)
         try:
             self._command_queue.put_nowait((raw_message, ws, generation))
@@ -1355,6 +1364,10 @@ class RemoteControlClient:
         """Execute queued WebSocket commands outside the I/O worker."""
 
         while not self._stop_event.is_set():
+            try:
+                self.realtime_sync.pump()
+            except Exception as exc:
+                logger.info(f'ewt command error_type={_safe_label(type(exc).__name__)}')
             try:
                 command_item = self._command_queue.get(timeout=0.05)
             except queue.Empty:
@@ -1533,6 +1546,7 @@ class RemoteControlClient:
         if not playback_rate > 0:
             playback_rate = 1.0
         if self._last_snapshot is None:
+            self.realtime_sync.on_local_snapshot(snapshot, now=now)
             result = self._report(
                 'report_playing', position, paused, 'TimeUpdate', playback_rate,
             )
