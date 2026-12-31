@@ -4,6 +4,7 @@ import unittest
 import urllib.error
 import urllib.request
 from configparser import ConfigParser
+from http.client import HTTPMessage
 from types import SimpleNamespace
 from unittest import mock
 
@@ -108,6 +109,87 @@ class HttpSecurityUnitTests(unittest.TestCase):
             logger.info.assert_called_once_with('open local folder')
         finally:
             tools.configs.platform = raw_platform
+
+
+class EarlyPostResponseTests(unittest.TestCase):
+    def make_post(self, path='/gui', *, ip='127.0.0.1', length='53', timeout=None):
+        handler = object.__new__(http_server.UserScriptRequestHandler)
+        handler.command = 'POST'
+        handler.path = path
+        handler.client_address = (ip, 12345)
+        handler.headers = HTTPMessage()
+        if length is not None:
+            handler.headers['Content-Length'] = length
+        io = mock.Mock()
+        handler.send_response = io.status
+        handler.send_header = io.header
+        handler.end_headers = io.end_headers
+        handler.wfile = io.output
+        handler.rfile = io.input
+        handler.connection = io.connection
+        handler.connection.gettimeout.return_value = timeout
+        handler._dispatch_post = mock.Mock(return_value=None)
+        return handler, io
+
+    def test_early_local_errors_write_and_flush_before_one_bounded_discard(self):
+        for path, protocol, code, reason in (
+                ('/gui', False, 404, 'route not found'),
+                ('/shutdown', False, 403, 'X-ETLP-Protocol: 1 is required'),
+                ('/openFolder', True, 400, 'Content-Type must be application/json')):
+            with self.subTest(path=path):
+                handler, io = self.make_post(path)
+                if protocol:
+                    handler.headers['X-ETLP-Protocol'] = '1'
+                handler.rfile.read1.return_value = b'partial'
+                with mock.patch.object(http_server.json, 'loads') as parse:
+                    handler.do_POST()
+                    handler.do_POST()
+                io.status.assert_called_once_with(code)
+                io.output.write.assert_called_once_with(json.dumps({'error': reason}).encode())
+                io.input.read1.assert_called_once_with(53)
+                io.input.read.assert_not_called()
+                self.assertEqual([mock.call(.05), mock.call(None)], io.connection.settimeout.call_args_list)
+                events = [call[0] for call in io.mock_calls]
+                self.assertLess(events.index('output.write'), events.index('output.flush'))
+                self.assertLess(events.index('output.flush'), events.index('input.read1'))
+                parse.assert_not_called()
+                handler._dispatch_post.assert_not_called()
+
+    def test_discard_timeout_restores_existing_shorter_socket_deadline(self):
+        handler, io = self.make_post(ip='::1', length='8192', timeout=.01)
+        io.input.read1.side_effect = TimeoutError()
+        handler.do_POST()
+        io.status.assert_called_once_with(404)
+        io.input.read1.assert_called_once_with(8192)
+        self.assertEqual([mock.call(.01), mock.call(.01)], io.connection.settimeout.call_args_list)
+
+    def test_ambiguous_large_and_nonlocal_rejections_do_not_read_or_change_timeout(self):
+        for ip, length, extra in (
+                ('192.0.2.1', '53', None), ('127.0.0.1', '53', ('transfer-encoding', 'chunked')),
+                ('127.0.0.1', '53', ('Expect', '100-continue')),
+                ('127.0.0.1', '53', ('Content-Length', '53')),
+                *(('127.0.0.1', n, None) for n in (None, '0', '-1', '+1', '1.5', 'a', '1, 1', '8193', '9' * 5000))):
+            with self.subTest(ip=ip, length=str(length)[:10], extra=extra):
+                handler, io = self.make_post(ip=ip, length=length)
+                if extra:
+                    handler.headers[extra[0]] = extra[1]
+                handler.do_POST()
+                io.status.assert_called_once_with(404)
+                self.assertEqual([], io.input.mock_calls)
+                self.assertEqual([], io.connection.mock_calls)
+
+    def test_consumed_bodies_never_trigger_a_second_read(self):
+        for body, code in ((b'{}', 200), (b'[]', 400), (b'{', 400)):
+            with self.subTest(body=body), mock.patch.object(http_server.configs, 'update'):
+                handler, io = self.make_post('/openFolder', length=str(len(body)))
+                handler.headers['X-ETLP-Protocol'] = '1'
+                handler.headers['Content-Type'] = 'application/json'
+                io.input.read.return_value = body
+                handler.do_POST()
+                io.status.assert_called_once_with(code)
+                io.input.read.assert_called_once_with(len(body))
+                io.input.read1.assert_not_called()
+                self.assertEqual([], io.connection.mock_calls)
 
 
 class HttpServerRouteTests(unittest.TestCase):

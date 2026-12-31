@@ -109,6 +109,8 @@ def run_server(ip='127.0.0.1', port=58000):
 class UserScriptRequestHandler(BaseHTTPRequestHandler):
 
     MAX_POST_BODY_BYTES = 1024 * 1024
+    _REJECTED_POST_MAX_BYTES = 8192
+    _REJECTED_POST_TIMEOUT = 0.05
     MEDIA_EXTENSIONS = frozenset(
         'webm mkv flv vob ogv ogg rrc gifv mng mov avi qt wmv yuv rm asf amv mp4 '
         'm4p m4v mpg mp2 mpeg mpe mpv svi 3gp 3g2 mxf roq nsv f4v f4p f4a f4b mod '
@@ -197,8 +199,36 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         return True
 
-    def _send_error(self, status, message):
-        self._send_json_response({'error': message}, status)
+    def _send_error(self, status, message, *, unread_post=False):
+        if self._send_json_response({'error': message}, status) and unread_post:
+            self._discard_rejected_post()
+
+    def _discard_rejected_post(self):
+        # On Windows, closing with an unread body can reset the connection
+        # before the local caller receives the rejection. Never parse it.
+        if (self.command != 'POST' or not is_loopback_address(self._client_ip())
+                or self._header('Transfer-Encoding') is not None or self._header('Expect') is not None):
+            return
+        lengths = [v for k, v in self.headers.items() if k.lower() == 'content-length']
+        if len(lengths) != 1 or not isinstance(lengths[0], str):
+            return
+        value = lengths[0].strip(' \t')
+        if not re.fullmatch(r'[0-9]{1,10}', value):
+            return
+        length = int(value)
+        if not 0 < length <= self._REJECTED_POST_MAX_BYTES:
+            return
+        try:
+            self.wfile.flush()
+            previous = self.connection.gettimeout()
+            try:
+                limit = self._REJECTED_POST_TIMEOUT
+                self.connection.settimeout(limit if previous is None else min(previous, limit))
+                self.rfile.read1(length)
+            finally:
+                self.connection.settimeout(previous)
+        except (OSError, ValueError):
+            pass  # The response was already sent. A short read or disconnect is harmless.
 
     def _send_empty_response(self, status=200):
         if getattr(self, '_response_sent', False):
@@ -213,7 +243,7 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
         content_type = self._header('Content-Type', '')
         media_type = content_type.split(';', 1)[0].strip().lower()
         if media_type != 'application/json':
-            self._send_error(400, 'Content-Type must be application/json')
+            self._send_error(400, 'Content-Type must be application/json', unread_post=True)
             return None
 
         length_header = self._header('Content-Length')
@@ -251,7 +281,7 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
             self._send_error(403, 'local action requires a loopback client')
             return False
         if not protocol_header_valid(self.headers):
-            self._send_error(403, f'{ETLP_PROTOCOL_HEADER}: 1 is required')
+            self._send_error(403, f'{ETLP_PROTOCOL_HEADER}: 1 is required', unread_post=True)
             return False
         return True
 
@@ -274,7 +304,7 @@ class UserScriptRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = self._request_path()
         if path not in self.POST_ROUTES:
-            self._send_error(404, 'route not found')
+            self._send_error(404, 'route not found', unread_post=True)
             return
         if not self._authorize_post(path):
             return
