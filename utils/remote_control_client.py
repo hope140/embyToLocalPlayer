@@ -252,6 +252,7 @@ class RemoteControlClient:
         self._in_command_worker = False
         self._started = False
         self._stopped_reported = False
+        self._stop_media_conflict = False
         self._session_capabilities_declared = False
         self._initial_playing_reported = False
         self._next_capabilities_attempt_at = 0.0
@@ -263,6 +264,7 @@ class RemoteControlClient:
         self._last_report_at = None
         self._last_snapshot_at = None
         self._last_position = None
+        self._last_position_media = None
         self._last_pause = None
         self._last_playback_rate = 1.0
         self._last_heartbeat_at = None
@@ -453,6 +455,7 @@ class RemoteControlClient:
         self._report_wakeup.clear()
         self._stop_report_requested.clear()
         self._stopped_reported = False
+        self._stop_media_conflict = False
         self._transport_state_required = True
         self._started = True
         self._report_thread = threading.Thread(
@@ -866,9 +869,8 @@ class RemoteControlClient:
                                               'file_path', 'basename', 'total_sec', 'media_path', 'stream_url') if k in ep})
                         self._last_snapshot = None
                         self._committed_sample_seq = snap.get('_sample_seq', self._committed_sample_seq)
-                        self._last_position = snap['position_sec']
-                        self._last_pause = snap['is_paused']
-                        self._last_playback_rate = snap.get('playback_rate', 1.0)
+                        self._remember_position(snap['position_sec'], snap['is_paused'],
+                                                snap.get('playback_rate', 1.0))
                         self._report_wakeup.set()
                         return source or True
         except Exception as exc:
@@ -1497,17 +1499,27 @@ class RemoteControlClient:
                 snap['_sample_seq'] = self._snapshot_sample_seq
             return snap
 
+    def _session_media(self):
+        return (str(getattr(self.session_api, 'item_id', '') or '').casefold(),
+                str(getattr(self.session_api, 'media_source_id', '') or '').casefold())
+
+    def _remember_position(self, position, paused, playback_rate):
+        self._last_position_media = self._session_media()
+        self._last_position = position
+        self._last_pause = paused
+        self._last_playback_rate = playback_rate
+
     def _episode_matches_session(self, ep):
         if not isinstance(ep, dict):
             return False
+        item, current_source = self._session_media()
         source = str(ep.get('media_source_id') or '').casefold()
-        if source != str(getattr(self.session_api, 'media_source_id', '') or '').casefold():
+        if source != current_source:
             return False
         # mpv selects the startup row by source. Its library ID can be the
         # alternate version's ID while the browser retains the parent item.
         if source and ep.get('is_start_file'):
             return True
-        item = str(getattr(self.session_api, 'item_id', '') or '').casefold()
         return item == str(ep.get('item_id') or '').casefold()
 
     def _snapshot_matches_current_media(self, snapshot):
@@ -1594,9 +1606,7 @@ class RemoteControlClient:
         if (switched or result) and isinstance(seq, int):
             self._committed_sample_seq = max(self._committed_sample_seq, seq)
         self._last_snapshot = None if playing and not result else dict(snapshot)
-        self._last_position = position
-        self._last_pause = paused
-        self._last_playback_rate = playback_rate
+        self._remember_position(position, paused, playback_rate)
         self._last_snapshot_at = now
         return result
 
@@ -1701,6 +1711,16 @@ class RemoteControlClient:
             if self._stopped_reported:
                 return False
             snapshot = self._snapshot()
+            # mpv can advance before shutdown. Both stop() and the report
+            # worker can get here, and the second read may no longer succeed.
+            if snapshot:
+                title = snapshot.get('media_title')
+                ep = self.episodes_by_title.get(title) if title else None
+                self._stop_media_conflict = ep is not None and not self._episode_matches_session(ep)
+            if self._stop_media_conflict:
+                if self._last_position_media != self._session_media():
+                    return False
+                snapshot = None
             if snapshot:
                 position = snapshot.get('position_sec', self._last_position or 0)
                 paused = bool(snapshot.get('is_paused', self._last_pause or False))

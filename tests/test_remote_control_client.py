@@ -585,6 +585,72 @@ class RemoteControlClientTests(unittest.TestCase):
         report.assert_called_once_with(force=True)
         self.assertEqual(self.api.reports[-1][0], 'stopped')
 
+    def test_stopped_uses_last_same_episode_sample_when_mpv_already_advanced(self):
+        self.client.episodes_by_title = {'EP2': {'item_id': 'item-2', 'media_source_id': 'source-2'}}
+        self.client.publish_snapshot(dict(media_title='EP1', position_sec=60, is_paused=True, playback_rate=1.5))
+        self.player.media_title = 'EP2'
+        self.player.position = 1
+        self.assertTrue(self.client._report_stopped())
+        self.assertEqual(('stopped', dict(position_sec=60, is_paused=True, playback_rate=1.5)),
+                         self.api.reports[-1])
+        self.assertEqual(('item-1', 'source-1'), (self.api.item_id, self.api.media_source_id))
+
+    def test_stopped_after_new_playing_failure_uses_newly_committed_identity(self):
+        self.client.episodes_by_title = {
+            'EP1': {'item_id': 'item-1', 'media_source_id': 'source-1'},
+            'EP2': {'item_id': 'item-2', 'media_source_id': 'source-2'},
+        }
+        self.player.media_title = 'EP1'
+        self.player.position = 60
+        self.client._report_snapshot()
+        with mock.patch.object(self.api, 'report_playing', side_effect=TimeoutError):
+            self.assertFalse(self.client.publish_snapshot(dict(media_title='EP2', position_sec=1)))
+        self.assertTrue(self.client._report_stopped())
+        self.assertEqual(('item-2', 'source-2'), (self.api.item_id, self.api.media_source_id))
+        self.assertEqual(('stopped', 1), (self.api.reports[-1][0], self.api.reports[-1][1]['position_sec']))
+
+    def test_stopped_uses_remote_load_confirmation_before_first_http_report(self):
+        target = self._switch_fixture()
+        self.client.episodes_by_title['first'] = {'item_id': 'item-1', 'media_source_id': 'source-1'}
+        old = self.client._snapshot()
+        self.assertTrue(self.client.handle_message(target))
+        with mock.patch.object(self.client, '_snapshot', return_value=old):
+            self.assertTrue(self.client._report_stopped())
+        self.assertEqual(('2', 's2'), (self.api.item_id, self.api.media_source_id))
+        self.assertEqual(('stopped', 52), (self.api.reports[-1][0], self.api.reports[-1][1]['position_sec']))
+
+    def test_stopped_retains_latest_position_when_title_is_unmapped(self):
+        self.client.episodes_by_title = {'EP1': {'item_id': 'item-1', 'media_source_id': 'source-1'}}
+        self.client.publish_snapshot(dict(media_title='EP1', position_sec=60))
+        self.player.media_title = 'unmapped'
+        self.player.position = 61
+        self.assertTrue(self.client._report_stopped())
+        self.assertEqual(61, self.api.reports[-1][1]['position_sec'])
+
+    def test_stopped_rejects_different_media_without_any_matching_sample(self):
+        self.client.episodes_by_title = {
+            'EP2': {'item_id': 'item-2', 'media_source_id': 'source-2'},
+            'partial': {'item_id': 'item-3'},
+        }
+        for title in ('EP2', 'partial'):
+            self.player.media_title = title
+            self.assertFalse(self.client._report_stopped())
+        with mock.patch.object(self.client, '_snapshot', return_value=None):
+            self.assertFalse(self.client._report_stopped())
+            self.assertEqual([], self.api.reports)
+            self.assertFalse(self.client._stopped_reported)
+            self.client.publish_snapshot(dict(media_title='EP1', position_sec=50))
+            self.assertTrue(self.client._report_stopped())
+            self.assertEqual(50, self.api.reports[-1][1]['position_sec'])
+
+    def test_stopped_never_reuses_position_from_preceding_identity(self):
+        self.client.episodes_by_title = {'EP1': {'item_id': 'item-1', 'media_source_id': 'source-1'}}
+        self.player.media_title = 'EP1'
+        self.client._report_snapshot()
+        self.api.switch_playback_item(item_id='item-1', media_source_id='another-source')
+        self.assertFalse(self.client._report_stopped())
+        self.assertEqual(['playing'], [k for k, _ in self.api.reports])
+
     def test_pause_seek_and_stopped_reports(self):
         self.assertTrue(self.client.publish_snapshot(
             {'position_sec': 10, 'is_paused': False}, now=0,
