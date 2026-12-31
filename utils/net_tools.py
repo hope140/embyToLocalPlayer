@@ -17,6 +17,8 @@ ssl_context = ssl.SSLContext() if configs.raw.getboolean('dev', 'skip_certificat
 
 logger = MyLogger()
 ETLP_USER_AGENT = 'embyToLocalPlayer/1.1'
+_REDIRECT_CACHE_LIMIT = 256
+_redirect_cache_lock = threading.Lock()
 redirect_url_cache = {}
 subtitle_cache_cleaned = False
 
@@ -133,40 +135,98 @@ def check_miss_runtime_start_sec(netloc, item_id, basename, start_sec=0, stop_se
         logger.info('check_miss_runtime: can not connect to server, check server_side_href setting')
 
 
-def check_redirect_cache_expired_loop():
-    redirect_time = {}
-    ini_dict = configs.get_match_value('', 'dev', 'redirect_expire_minute', get_ini_dict=True)
-    if not ini_dict:
-        return
-    ini_dict = {k:int(v) for k,v in ini_dict.items()}
-    logger.info(f'redirect_cache_expire: {ini_dict}')
-    pattern = re.compile('|'.join(ini_dict.keys()))
-    while True:
-        now = time.time()
-        for url in list(redirect_url_cache.keys()):
-            match = pattern.search(url)
-            if not match:
-                continue
-            if before := redirect_time.get(url):
-                expire = ini_dict[match[0]] * 60
-                if (before + expire) < now:
-                    del redirect_url_cache[url]
-                    del redirect_time[url]
-                    logger.info('redirect_cache_expired')
-            else:
-                redirect_time[url] = now
-                continue
+def _redirect_cache_key(source, key_trim, follow_redirect):
+    if key_trim:
+        # Filter by parameter name without re-encoding signed fields or losing
+        # duplicate values, flags or parameters following the session ID.
+        query = '&'.join(field for field in source.query.split('&')
+                         if urllib.parse.unquote_plus(field.partition('=')[0]) != key_trim)
+        source = source._replace(query=query)
+    return bool(follow_redirect), hashlib.sha256(source.geturl().encode('utf-8')).digest()
 
+
+def _redirect_rules():
+    raw = configs.raw.get('dev', 'redirect_expire_minute', raw=True, fallback='')
+    rules = {}
+    for entry in raw.replace('；', ';').replace('：', ':').split(';'):
+        keyword, _, minutes = entry.rpartition(':')
+        try:
+            seconds = float(int(minutes) * 60)
+        except (ValueError, OverflowError):
+            continue
+        if keyword.strip() and seconds >= 0:
+            rules[keyword.strip()] = seconds
+    return rules
+
+
+def _redirect_lifetime(source):
+    host = source.netloc.rsplit('@', 1)[-1].casefold()
+    origin = f'{source.scheme}://{host}'
+    earliest, lifetime = float('inf'), float('inf')
+    for keyword, seconds in _redirect_rules().items():
+        if '/' in keyword:
+            # Explicit URL or path rules keep the path's original case.
+            scheme, separator, rest = keyword.rpartition('://')
+            authority, slash, path = rest.partition('/')
+            prefix = (scheme + separator + authority).casefold()
+            if prefix and origin.endswith(prefix) and source.path.startswith(slash + path):
+                index = len(origin) - len(prefix)
+            else:
+                index = source.path.find(keyword)
+                if index >= 0:
+                    index += len(origin)
+        else:
+            index = host.find(keyword.casefold())
+            if index >= 0:
+                index += len(origin) - len(host)
+        if 0 <= index < earliest:
+            earliest, lifetime = index, seconds
+    return lifetime
+
+
+def _expire_redirects_locked(now):
+    for key, (_, deadline) in tuple(redirect_url_cache.items()):
+        if deadline <= now:
+            del redirect_url_cache[key]
+
+
+def _cached_redirect(key, *, publish=None):
+    """Read or fill one slot. A concurrent lookup may already have filled it."""
+    with _redirect_cache_lock:
+        now = time.monotonic()
+        cached = redirect_url_cache.get(key)
+        if cached:
+            if now < cached[1]:
+                return cached[0]
+            del redirect_url_cache[key]
+        if publish is None or now >= publish[1]:
+            return None
+        if len(redirect_url_cache) >= _REDIRECT_CACHE_LIMIT:
+            _expire_redirects_locked(now)
+            if len(redirect_url_cache) >= _REDIRECT_CACHE_LIMIT:
+                del redirect_url_cache[next(iter(redirect_url_cache))]
+        redirect_url_cache[key] = publish
+        return publish[0]
+
+
+def check_redirect_cache_expired_loop():
+    if not any(_redirect_rules().values()):
+        return
+    while True:
+        with _redirect_cache_lock:
+            _expire_redirects_locked(time.monotonic())
         time.sleep(300)
 
 
 def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     jump_url = url
-    key = url.split(key_trim)[0] if key_trim else url
-    if cache := redirect_url_cache.get(key):
-        return cache
-    start = time.time()
+    start = time.monotonic()
     try:
+        source = urllib.parse.urlsplit(url)
+        key = _redirect_cache_key(source, key_trim, follow_redirect)
+        if cached := _cached_redirect(key):
+            return cached
+
         redirect_handler = FollowHTTPRedirectHandler if follow_redirect else SkipHTTPRedirectHandler
         # FollowHTTPRedirectHandler, # 系统代理有可能很慢，默认不启用
         timeout = 30 if follow_redirect else 5
@@ -195,10 +255,13 @@ def get_redirect_url(url, key_trim='PlaySessionId', follow_redirect=False):
     except Exception as e:
         logger.error(f'get_redirect_url failed error_type={type(e).__name__}')
         jump_url = url
-    _log = f'get_redirect_url: used time={str(time.time() - start)[:4]}'
+    finished = time.monotonic()
+    _log = f'get_redirect_url: used time={str(finished - start)[:4]}'
     if jump_url != url:
         logger.info(f'{_log} success')
-        redirect_url_cache[key] = jump_url
+        lifetime = _redirect_lifetime(source)
+        if lifetime:
+            _cached_redirect(key, publish=(jump_url, finished + lifetime))
     else:
         logger.info(f'{_log} fail\nredirect not found, may need to disable it')
     return jump_url

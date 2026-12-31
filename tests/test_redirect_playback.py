@@ -2,6 +2,9 @@ import io
 import threading
 import unittest
 import urllib.error
+from configparser import ConfigParser
+from contextlib import nullcontext
+from types import SimpleNamespace
 from unittest import mock
 
 from tests.test_players import _FakeMpv
@@ -55,6 +58,149 @@ class RedirectLookupTests(unittest.TestCase):
         opener = mock.patch.object(net_tools.urllib.request, 'build_opener')
         self.open = opener.start().return_value.open
         self.addCleanup(opener.stop)
+
+    def cache_rules(self, rules=''):
+        raw = ConfigParser()
+        raw.read_dict({'dev': {'redirect_expire_minute': rules}})
+        config = mock.patch.object(net_tools.configs, 'raw', raw)
+        config.start()
+        self.addCleanup(config.stop)
+        timer = mock.patch.object(net_tools, 'time')
+        self.clock = timer.start()
+        self.addCleanup(timer.stop)
+        self.now = 0.
+        self.clock.monotonic.side_effect = lambda: self.now
+        self.clock.time.side_effect = lambda: 10000 - self.now
+        handler = mock.patch.object(net_tools.urllib.request, 'HTTPSHandler')
+        handler.start()
+        self.addCleanup(handler.stop)
+        self.open.side_effect = lambda *a, **k: nullcontext(
+            SimpleNamespace(url=f'https://cdn.test/{self.open.call_count}'))
+
+    def test_cache_excludes_only_the_session_query_key(self):
+        self.cache_rules()
+        url = 'https://origin.test/videos/1?api_key=PRIVATE&PlaySessionId=a&variant=720'
+        first = net_tools.get_redirect_url(url)
+        self.assertEqual(first, net_tools.get_redirect_url(url.replace('Id=a', 'Id=b')))
+        self.assertEqual(first, net_tools.get_redirect_url(url.replace('PlaySessionId=a&', '')))
+        self.assertEqual(1, self.open.call_count)
+        for changed in (url.replace('720', '1080'), url.replace('PRIVATE', 'other'),
+                        url.replace('Id=a', 'IdExtra=a'), url + '&flag=', url + '&variant=720'):
+            self.assertNotEqual(first, net_tools.get_redirect_url(changed))
+        self.assertNotIn('PRIVATE', repr(list(net_tools.redirect_url_cache)))
+
+    def test_cache_preserves_path_value_and_query_encoding_and_separates_follow_mode(self):
+        self.cache_rules()
+        url = 'https://origin.test/PlaySessionId/one?note=PlaySessionId&item=a%20b'
+        first = net_tools.get_redirect_url(url)
+        for changed in (url.replace('/one', '/two'), url.replace('=PlaySessionId', '=another'),
+                        url.replace('%20', '+')):
+            self.assertNotEqual(first, net_tools.get_redirect_url(changed))
+        followed = net_tools.get_redirect_url(url, follow_redirect=True)
+        self.assertNotEqual(first, followed)
+        self.assertEqual(followed, net_tools.get_redirect_url(url, follow_redirect=True))
+        self.assertEqual(first, net_tools.get_redirect_url(url))
+
+    def test_expiry_runs_from_lookup_success_and_is_checked_before_reuse(self):
+        self.cache_rules('ORIGIN.test:1')
+        resolve = self.open.side_effect
+
+        def delayed(*args, **kwargs):
+            self.now += 10
+            return resolve(*args, **kwargs)
+
+        self.open.side_effect = delayed
+        first = net_tools.get_redirect_url(ORIGIN)
+        self.now = 69.999
+        self.assertEqual(first, net_tools.get_redirect_url(ORIGIN))
+        self.now = 70
+        self.assertNotEqual(first, net_tools.get_redirect_url(ORIGIN))
+        self.assertEqual(2, self.open.call_count)
+
+    def test_expiry_keywords_match_authority_or_explicit_case_sensitive_path_only(self):
+        self.cache_rules('video:1; /Library/Movies:1; https://EDGE.test:8096/Box:1; /edge:1; '
+                         'bad; broken:x; :0; nope:-3')
+        urls = ('https://VIDEO.test/1', 'https://origin.test/Library/Movies/1', 'https://edge.test:8096/Box/1',
+                'https://origin.test/videos/1?token=video', 'https://origin.test/library/Movies/1',
+                'https://edge.test:8096/box/1', 'https://edge.test/other')
+        initial = [net_tools.get_redirect_url(url) for url in urls]
+        self.now = 60
+        for index, url in enumerate(urls):
+            with self.subTest(url=url):
+                self.assertEqual(index >= 3, initial[index] == net_tools.get_redirect_url(url))
+
+    def test_zero_minute_rule_never_reuses_a_redirect(self):
+        self.cache_rules('ignored；origin：0')
+        self.assertNotEqual(net_tools.get_redirect_url(ORIGIN), net_tools.get_redirect_url(ORIGIN))
+        self.assertEqual({}, net_tools.redirect_url_cache)
+
+    def test_late_publication_cannot_shorten_a_fresher_lookup(self):
+        self.cache_rules('origin:1')
+        newer = []
+
+        def interleave(*args):
+            if self.now == 0:
+                self.now = 10
+                newer.append(net_tools.get_redirect_url(ORIGIN))
+
+        with mock.patch.object(net_tools.logger, 'info', side_effect=interleave):
+            net_tools.get_redirect_url(ORIGIN)
+        self.now = 61
+        self.assertEqual(newer[0], net_tools.get_redirect_url(ORIGIN))
+        self.assertEqual(2, self.open.call_count)
+
+    def test_capacity_prefers_expired_then_oldest_success(self):
+        self.cache_rules('soon.test:1')
+        first = net_tools.get_redirect_url(ORIGIN)
+        net_tools.get_redirect_url('https://soon.test/temporary')
+        for n in range(254):
+            net_tools.get_redirect_url(f'https://stable.test/{n}')
+        self.now = 60
+        net_tools.get_redirect_url('https://stable.test/next')
+        self.assertEqual(256, len(net_tools.redirect_url_cache))
+        self.assertEqual(first, net_tools.get_redirect_url(ORIGIN))
+        net_tools.get_redirect_url('https://stable.test/newer')
+        self.assertNotEqual(first, net_tools.get_redirect_url(ORIGIN))
+        self.assertEqual(256, len(net_tools.redirect_url_cache))
+
+    def test_cleanup_can_run_during_lookup_without_removing_its_new_result(self):
+        self.cache_rules('origin:1; malformed')
+        initial = net_tools.get_redirect_url(ORIGIN)
+        net_tools.get_redirect_url('https://origin.test/also-expired')
+        self.now = 60
+        started, finish, swept = threading.Event(), threading.Event(), threading.Event()
+        resolve = self.open.side_effect
+
+        def blocked(*args, **kwargs):
+            started.set()
+            finish.wait(3)
+            return resolve(*args, **kwargs)
+
+        def sweep():
+            try:
+                net_tools.check_redirect_cache_expired_loop()
+            except StopIteration:
+                swept.set()
+
+        self.clock.sleep.side_effect = StopIteration
+        self.open.side_effect = blocked
+        results = []
+        worker = threading.Thread(target=lambda: results.append(net_tools.get_redirect_url(ORIGIN)))
+        cleaner = threading.Thread(target=sweep)
+        worker.start()
+        try:
+            self.assertTrue(started.wait(1))
+            cleaner.start()
+            self.assertTrue(swept.wait(1))
+            self.assertEqual({}, net_tools.redirect_url_cache)
+        finally:
+            finish.set()
+            worker.join(3)
+            if cleaner.ident is not None:
+                cleaner.join(3)
+        self.assertNotEqual(initial, results[0])
+        self.assertEqual(results[0], net_tools.get_redirect_url(ORIGIN))
+        self.assertEqual(3, self.open.call_count)
 
     def test_relative_redirect_resolves_from_requested_url_and_closes_response(self):
         body = io.BytesIO()
