@@ -2,7 +2,7 @@
 
 在 Emby 网页点播放，ETLP 会在这台电脑上打开 mpv 或 mpv.net。你可以从上次的位置继续看，连续播放剧集，也可以在 Emby 控制台暂停、定位和停止播放。
 
-**当前测试版为 [2026.12.29.1-beta](docs/2026-12-29.1-beta-release.md)**，加固 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether) 实时同步在连续拖动、并发心跳/纠偏与自动切集时的保护、串行顺序和媒体身份校验。已安装 `2026.12.28` 版 beta 浏览器脚本的用户只需更新程序并刷新 Emby。
+**当前测试版为 [2026.12.31-beta](docs/2026-12-31-beta-release.md)**，配套 [EmbyWatchTogether](https://github.com/hope140/EmbyWatchTogether) v1.8.1.17 和支持 V2 的播放端。已安装 `2026.12.28` 版 beta 浏览器脚本的用户可沿用现有脚本。
 
 [安装](#install) · [升级](#upgrade) · [配置](#configuration) · [常见问题](#faq) · [更新日志](docs/CHANGELOG.md) · [维护文档](docs/README.md)
 
@@ -10,7 +10,7 @@
 
 | 频道 | Windows 程序 | 浏览器脚本 |
 | --- | --- | --- |
-| **beta** · 2026.12.29.1-beta | [GitCode 下载 ZIP](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.29.1-beta/attach_files/etlp-remote-control-beta.zip/download) · [校验文件](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.29.1-beta/attach_files/etlp-remote-control-beta.zip.sha256/download) · [GitHub 备用](https://github.com/hope140/embyToLocalPlayer/releases/tag/2026.12.29.1-beta) | [安装 beta 脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js) |
+| **beta** · 2026.12.31-beta | [GitCode 下载 ZIP](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.31-beta/attach_files/etlp-remote-control-beta.zip/download) · [校验文件](https://api.gitcode.com/api/v5/repos/h0pe14o/embyToLocalPlayer/releases/2026.12.31-beta/attach_files/etlp-remote-control-beta.zip.sha256/download) · [GitHub 备用](https://github.com/hope140/embyToLocalPlayer/releases/tag/2026.12.31-beta) | [安装 beta 脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/beta/user_script/embyToLocalPlayer.user.js) |
 | stable · 2026.09.11 | [GitCode 发布页](https://gitcode.com/h0pe14o/embyToLocalPlayer/releases/tag/2026.09.11) · [GitHub 发布页](https://github.com/hope140/embyToLocalPlayer/releases/tag/2026.09.11) | [安装 stable 脚本](https://raw.githubusercontent.com/hope140/embyToLocalPlayer/stable/user_script/embyToLocalPlayer.user.js) |
 
 程序和脚本选同一行，浏览器里只启用一份。测试版下载 `etlp-remote-control-beta.zip`，稳定版下载 `etlp-remote-control-stable.zip`。两者都自带 Windows Python 运行时，播放器需另行准备。页面上的源码压缩包适合[从源码运行](#source)。
