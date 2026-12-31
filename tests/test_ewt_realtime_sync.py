@@ -345,6 +345,65 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertFalse(self.mpv.paused)
         self.assertEqual([], self.seek_calls())
 
+    def test_user_pause_during_local_buffering_survives_recovery(self):
+        self.bind(paused=False)
+        self.observe(buffering=True)
+        self.target(Rev=2, Intent='play', Hold='buffering')
+        self.assertTrue(self.observe(1, paused=True))
+        self.assertEqual('pause', self.body['action'])
+        pause = self.body['seq']
+        self.client.pump()
+        self.observe(buffering=False)
+        self.assertEqual((False, True), (self.body['buffering'], self.body['paused']))
+        self.target(Rev=3, Intent='pause', AcceptedSeq=pause)
+        self.assertEqual(3, self.body['appliedRev'])
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual([], self.mpv.commands)
+        self.assertEqual(['pause'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+
+    def test_worker_observes_local_cache_pause_once_before_reporter(self):
+        self.bind(paused=False)
+        self.observe(buffering=True)
+        goal = dict(Rev=2, Intent='play', Hold='buffering')
+        self.target(**goal)
+        self.mpv.paused = True
+        self.target(**goal)
+        self.assertEqual('pause', self.body.get('action'))
+        self.observe()
+        self.target(**goal)
+        self.observe(buffering=False)
+        self.assertFalse(self.body['buffering'])
+        self.assertEqual(['pause'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+        self.assertEqual([], self.mpv.commands)
+
+    def test_pause_and_cache_recovery_in_one_sample_send_both_in_order(self):
+        self.bind(paused=False)
+        self.observe(buffering=True)
+        self.target(Rev=2, Intent='play', Hold='buffering')
+        self.sent.clear()
+        self.observe(paused=True, buffering=False)
+        self.assertEqual([MSG_INTENT, MSG_REPORT], [k for k, _ in self.sent])
+        self.assertEqual('pause', self.sent[0][1]['action'])
+        self.assertFalse(self.body['buffering'])
+        self.assertTrue(self.body['paused'])
+
+    def test_pending_room_pause_during_cache_fill_is_not_user_input(self):
+        self.bind(paused=False)
+        with mock.patch('utils.ewt_realtime_sync.mpv_set_pause', return_value=True) as pause:
+            self.target(Rev=2, Intent='play', Hold='buffering')
+            self.observe(buffering=True, paused=True)
+            self.client.pump()
+            pause.assert_called_once()
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
+    def test_unconfirmed_media_cannot_send_pause_when_cache_fills(self):
+        self.invite()
+        self.assertTrue(self.client.offer_message(MSG_TARGET, dict(WIRE['target'], Intent='play', Hold='buffering')))
+        self.observe(paused=False, buffering=True)
+        self.observe(paused=True)
+        self.client.pump()
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
     def test_recovered_player_waits_for_peer_only_after_its_recovery_echo(self):
         self.bind(paused=False)
         self.observe(buffering=True)
@@ -358,6 +417,26 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.target(EchoReportSeq=recovered, **goal)
         self.assertTrue(self.mpv.paused)
         self.assertEqual(2, self.body['appliedRev'])
+        self.observe()
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
+    def test_user_pause_while_waiting_for_recovery_echo_is_kept(self):
+        self.bind(paused=False)
+        self.observe(buffering=True)
+        wait = self.body['seq']
+        goal = dict(Rev=2, Intent='play', Hold='buffering')
+        self.target(**goal)
+        self.observe(buffering=False)
+        recovered = self.body['seq']
+        self.target(EchoReportSeq=wait, **goal)
+        self.observe(paused=True)
+        self.assertEqual('pause', self.body.get('action'))
+        pause = self.body['seq']
+        self.target(EchoReportSeq=recovered, **goal)
+        self.target(Rev=3, Intent='pause', AcceptedSeq=pause)
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual([], self.mpv.commands)
+        self.assertEqual(['pause'], [p['action'] for k, p in self.sent if k == MSG_INTENT])
 
     def test_hold_seek_that_starts_buffering_does_not_chain_a_pause(self):
         self.bind(paused=False)

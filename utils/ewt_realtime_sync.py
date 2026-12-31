@@ -191,6 +191,10 @@ class _Binding:
     # Only an activation or a new mediaRev may open a different file.
     loaded_rev: int = 0
 
+    @property
+    def awaiting_recovery_echo(self):
+        return self.buffered_seq > 0 and self.last_echo <= self.buffered_seq
+
 
 class EwtRealtimeSyncClient:
     def __init__(self, *, device_id, send_ws_message, get_snapshot, item_id='',
@@ -543,6 +547,34 @@ class EwtRealtimeSyncClient:
             b.applied = 0
             b.loaded_rev = 0
 
+    def _can_take_input(self, b, goal):
+        # A new playback instance clears applied and loaded_rev until verified.
+        return (not b.loading and not b.operation and b.phase == 'ready'
+                and goal.hold in ('', 'buffering') and b.loaded_rev == goal.media_rev <= b.applied
+                and goal.matches(self.item_id, self.media_source_id))
+
+    def _cache_toggle(self, b, goal, previous, s):
+        # mpv exposes user pause separately from paused-for-cache. No position
+        # or rate changes can be inferred from a cache transition.
+        if not previous or s.paused == previous.paused:
+            return None
+        with self._writer:
+            with self._lock:
+                if not (previous.buffering or s.buffering or (goal.buffer_hold and b.awaiting_recovery_echo)):
+                    return None
+                if (not self._current(b) or b.target is not goal or (s.seq and s.seq < self._sample_seq)
+                        or (b.sample is not previous and b.sample is not s)):
+                    return False
+                if (not self._can_take_input(b, goal) or (goal.rev != b.applied and not goal.buffer_hold)
+                        or (s.paused and b.held_playback == self._playback)):
+                    return None
+                b.sample = s
+                b.held_playback = ''
+            sent = self._intent(b, 'pause' if s.paused else 'play', expected_goal=goal)
+            if sent and previous.buffering != s.buffering:
+                self._report(b)
+            return sent
+
     def on_local_snapshot(self, snapshot, now=None):
         now = self._clock() if now is None else now
         with self._writer:
@@ -564,12 +596,14 @@ class EwtRealtimeSyncClient:
                 pending = goal.rev != b.applied or b.operation is not None
                 if pending or buffer_change:
                     self._dirty.set()
-                if pending and not (buffer_change and goal.buffer_hold):
-                    # A pause reported during a local seek can be toggled
-                    # again before either the seek or its acknowledgement.
-                    if not (goal.rev == b.applied and b.operation and
-                            b.pending_intent > b.operation.start_seq and prev and prev.paused != s.paused):
-                        return False
+                # A user can toggle again before the local seek or its acknowledgement.
+                drift_toggle = (goal.rev == b.applied and b.operation and
+                                b.pending_intent > b.operation.start_seq and prev and prev.paused != s.paused)
+            toggle = self._cache_toggle(b, goal, prev, s)
+            if toggle is not None:
+                return toggle
+            if pending and not drift_toggle and not (buffer_change and goal.buffer_hold):
+                return False
             if buffer_change:
                 return self._report(b)
             return self._local_change(b, goal, prev, s)
@@ -678,10 +712,12 @@ class EwtRealtimeSyncClient:
             if self._clock() - goal.received >= MAX_LOAD:
                 return self._fail(b, goal, 'media_unavailable')
             return False
+        toggle = self._cache_toggle(b, goal, previous, s)
+        if toggle is not None:
+            return toggle
         # The room hold pauses the healthy peer, not the player filling its cache.
         # Keep reporting until EWT has seen recovery, even on a delayed connection.
-        if (goal.buffer_hold and
-                (s.buffering or (b.buffered_seq and b.last_echo <= b.buffered_seq))):
+        if goal.buffer_hold and (s.buffering or b.awaiting_recovery_echo):
             return self._progress(b, goal, s, 'ready')
         if stable:
             # A user action may have landed after the last poll but before
