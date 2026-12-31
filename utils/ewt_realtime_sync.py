@@ -65,6 +65,7 @@ class _Sample:
     speed: float
     title: str
     seq: int
+    state_known: bool
 
     @staticmethod
     def read(snapshot, now):
@@ -76,7 +77,8 @@ class _Sample:
         return _Sample(now, _milliseconds(pos), bool(snapshot.get('is_paused')),
                        bool(snapshot.get('is_buffering')), rate,
                        str(snapshot.get('media_title') or '').strip(),
-                       int(snapshot.get('_sample_seq') or 0))
+                       int(snapshot.get('_sample_seq') or 0),
+                       type(snapshot.get('is_paused')) is bool and type(snapshot.get('is_buffering')) is bool)
 
     def projected(self, now):
         if self.paused or self.buffering:
@@ -109,6 +111,7 @@ class _Goal:
     hold: str
     rate: float
     received: float
+    origin: tuple
 
     @property
     def paused(self):
@@ -117,6 +120,17 @@ class _Goal:
     @property
     def buffer_hold(self):
         return self.intent == 'play' and self.hold == 'buffering'
+
+    @staticmethod
+    def _origin_key(data):
+        origin = data.get('origin')
+        if not isinstance(origin, dict) or type(data.get('isprimary')) is not bool:
+            return None
+        origin = {str(k).casefold(): v for k, v in origin.items()}
+        member, seq = origin.get('member'), origin.get('seq')
+        if member in ('primary', 'peer') and type(seq) is int and seq > 0 and _number(seq):
+            return member, seq, data['isprimary']
+        return None
 
     @classmethod
     def parse(cls, data, now):
@@ -131,7 +145,7 @@ class _Goal:
                 or intent not in ('play', 'pause') or hold not in ('', 'loading', 'buffering', 'resync')):
             return None
         return cls(rev, media, item, source, data['anchorms'], data['anchorserverms'],
-                   intent, hold, rate, now)
+                   intent, hold, rate, now, cls._origin_key(data))
 
     def projected(self, now, offset):
         elapsed = 0 if self.paused else max(0, now * 1000 + offset - self.anchor)
@@ -171,6 +185,7 @@ class _Binding:
     accepted: int = 0
     pending_intent: int = 0
     target: _Goal = None
+    clock_update: bool = False
     sample: _Sample = None
     rate: float = 1.
     initial_rate: float = None
@@ -487,10 +502,9 @@ class EwtRealtimeSyncClient:
                     # media change path advances it only after mpv confirms.
                     b.expires = now + LEASE
                 self._echo(b, d, now)
-                accepted = d.get('acceptedseq', 0)
-                if _number(accepted):
-                    b.accepted = max(b.accepted, min(accepted, b.seq))
                 if b.target is None or goal.rev > b.target.rev:
+                    # Check continuity before this frame can acknowledge a pending input.
+                    b.clock_update = self._is_clock_update(b, goal)
                     b.epoch = epoch
                     b.target = goal
                     if goal.intent == 'pause':
@@ -499,6 +513,9 @@ class EwtRealtimeSyncClient:
                     if b.offset is None:
                         server_ms = d.get('serversendms', goal.anchor)
                         b.offset = (server_ms if _number(server_ms) else goal.anchor) - now * 1000
+                accepted = d.get('acceptedseq', 0)
+                if _number(accepted):
+                    b.accepted = max(b.accepted, min(accepted, b.seq))
             self._dirty.set()
             return True
 
@@ -620,6 +637,16 @@ class EwtRealtimeSyncClient:
                 and goal.hold in ('', 'buffering') and b.loaded_rev == goal.media_rev <= b.applied
                 and goal.matches(self.item_id, self.media_source_id))
 
+    def _is_clock_update(self, b, goal):
+        previous = b.target
+        return (previous is not None and previous.rev == b.applied and goal.rev == previous.rev + 1
+                and b.pending_intent <= b.accepted and self._can_take_input(b, goal)
+                and previous.origin is not None and previous.origin == goal.origin
+                and not previous.paused and not goal.paused and previous.rate == goal.rate
+                and previous.media_rev == goal.media_rev and _same(previous.item, goal.item)
+                and bool(goal.source.strip()) and _same(previous.source, goal.source)
+                and b.sample is not None and b.sample.state_known and not b.sample.paused and not b.sample.buffering)
+
     def _cache_toggle(self, b, goal, previous, s):
         # mpv exposes user pause separately from paused-for-cache. No position
         # or rate changes can be inferred from a cache transition.
@@ -665,7 +692,8 @@ class EwtRealtimeSyncClient:
                     self._dirty.set()
                 # An intermediate target cannot be applied until the latest
                 # intent is acknowledged. The user can still adjust this file.
-                continuing = (b.pending_intent > b.accepted and not goal.hold and self._can_take_input(b, goal))
+                continuing = ((b.pending_intent > b.accepted or (b.clock_update and s.state_known))
+                              and not goal.hold and self._can_take_input(b, goal))
                 # A user can toggle again before the local seek or its acknowledgement.
                 drift_toggle = (goal.rev == b.applied and b.operation and
                                 b.pending_intent > b.operation.start_seq and prev and prev.paused != s.paused)
@@ -773,6 +801,8 @@ class EwtRealtimeSyncClient:
                 return False
             previous = b.sample
             stable = goal.rev == b.applied and not b.operation
+            calibrating = (b.clock_update and goal.rev == b.applied + 1 and s and s.state_known
+                           and self._can_take_input(b, goal))
             if s:
                 if b.initial_rate is None:
                     b.initial_rate = s.speed
@@ -789,12 +819,21 @@ class EwtRealtimeSyncClient:
         # Keep reporting until EWT has seen recovery, even on a delayed connection.
         if goal.buffer_hold and (s.buffering or b.awaiting_recovery_echo):
             return self._progress(b, goal, s, 'ready')
-        if stable:
+        if stable or calibrating:
             # A user action may have landed after the last poll but before
             # this clock update. Never steer back over that action.
             if self._local_change(b, goal, previous, s):
                 return True
-            return self._correct(b, goal, s)
+            if stable:
+                return self._correct(b, goal, s)
+            if not s.paused and not s.buffering and abs(s.ms - goal.projected(s.at, b.offset)) <= LANDING_MS:
+                if not self._correct(b, goal, s):
+                    return False
+                with self._lock:
+                    if not self._current_sample(b, goal, playback, s):
+                        return False
+                    b.applied = goal.rev
+                return self._report(b)
 
         # Never replay a command while waiting for its property to settle.
         # A newer revision may supersede the goal, not the in-flight IPC.

@@ -525,6 +525,110 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertTrue(self.mpv.paused)
         self.assertEqual(3, self.body['appliedRev'])
 
+    def next_clock_target(self, **changes):
+        if self.client.is_realtime_active:
+            self.client.handle_message(MSG_REVOKE, WIRE['revoke'])
+        self.mpv.paused, self.mpv.buffering, self.mpv.speed, self.mpv.position = False, False, 2., 120.
+        goal = dict(Intent='play', BaseRate=2, Origin={'Member': 'primary', 'Seq': 7})
+        goal.update(changes)
+        self.invite(IsPrimary=goal.get('IsPrimary', False))
+        self.assertTrue(self.target(**goal))
+        self.assertEqual(1, self.body['appliedRev'])
+        self.sent.clear()
+        self.mpv.commands.clear()
+        return dict(goal, Rev=2, AnchorMs=120465)
+
+    def test_continuous_clock_update_confirms_real_position_and_uses_local_speed(self):
+        for delta in (350, 465, 1250, -465):
+            with self.subTest(delta=delta):
+                goal = self.next_clock_target()
+                self.now += .5
+                self.mpv.position = 121
+                goal.update(AnchorMs=120000 + delta, Origin={'member': 'primary', 'sEq': 7})
+                self.target(**goal)
+                self.assertEqual([], self.seek_calls())
+                self.assertEqual((121000, 2, 2, 2), (self.body['positionMs'], self.body['receivedRev'],
+                                                    self.body['appliedRev'], self.body['baseRate']))
+                self.assertAlmostEqual(2 * compute_drift_correction(-delta)[1], self.mpv.speed)
+                self.observe(.25, position=121 + self.mpv.speed * .25)
+                self.target(**goal)
+                self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+                self.assertEqual([], self.seek_calls())
+
+    def test_clock_update_on_primary_with_peer_origin_does_not_seek_or_steer(self):
+        goal = self.next_clock_target(IsPrimary=True, Origin={'Member': 'peer', 'Seq': 4})
+        self.target(**goal)
+        self.assertEqual((2, 120000), (self.body['appliedRev'], self.body['positionMs']))
+        self.assertEqual([], self.mpv.commands)
+
+    def test_clock_optimization_requires_valid_origin_on_both_targets(self):
+        for origin in (None, {}, {'Member': 'admin', 'Seq': 7}, {'Member': 'primary'},
+                       *({'Member': 'primary', 'Seq': seq} for seq in (True, 0, -1, '7', 7.5, 2**53))):
+            with self.subTest(origin=origin):
+                goal = self.next_clock_target(Origin=origin)
+                self.target(**goal)
+                self.assertEqual(1, len(self.seek_calls()))
+
+    def test_clock_optimization_never_hides_explicit_or_discontinuous_targets(self):
+        for change in (dict(Origin={'Member': 'peer', 'Seq': 7}), dict(Origin={'Member': 'primary', 'Seq': 8}),
+                       dict(Origin=None), dict(Rev=3), dict(MediaRev=2), dict(MediaSourceId=''),
+                       dict(IsPrimary=True), dict(IsPrimary=None), dict(BaseRate=1.5),
+                       dict(Intent='pause'), dict(Hold='loading'), dict(AnchorMs=121251), dict(AnchorMs=118749)):
+            with self.subTest(change=change):
+                goal = self.next_clock_target()
+                goal.update(change)
+                self.target(**goal)
+                self.assertEqual(1, len(self.seek_calls()))
+
+    def test_clock_update_after_a_hold_or_unknown_native_state_uses_normal_alignment(self):
+        goal = self.next_clock_target(Hold='loading')
+        goal['Hold'] = ''
+        self.target(**goal)
+        self.assertEqual(1, len(self.seek_calls()))
+        for state in (dict(is_buffering=True), dict(is_buffering=None), dict(is_paused=None)):
+            with self.subTest(state=state):
+                goal = self.next_clock_target()
+                self.snapshot.side_effect = lambda: dict(self.mpv.snapshot(), **state)
+                self.target(**goal)
+                self.assertEqual(1, len(self.seek_calls()))
+                self.snapshot.side_effect = self.mpv.snapshot
+
+    def test_clock_update_cannot_replace_unobserved_user_actions(self):
+        for reporter_first in (True, False):
+            for action in ('seek', 'pause'):
+                with self.subTest(reporter_first=reporter_first, action=action):
+                    goal = self.next_clock_target()
+                    if action == 'seek':
+                        self.mpv.position = 42
+                    else:
+                        self.mpv.paused = True
+                    self.client.offer_message(MSG_TARGET, dict(WIRE['target'], **goal))
+                    if reporter_first:
+                        self.client.on_local_snapshot(self.mpv.snapshot())
+                    self.client.pump()
+                    self.assertEqual([action], [p['action'] for k, p in self.sent if k == MSG_INTENT])
+                    self.assertEqual([], self.mpv.commands)
+
+    def test_first_ack_of_local_input_is_not_a_clock_adjustment(self):
+        goal = self.next_clock_target()
+        self.observe(0, position=45)
+        goal.update(AnchorMs=45465, AcceptedSeq=self.body['seq'])
+        self.target(**goal)
+        self.assertEqual(1, len(self.seek_calls()))
+        self.assertAlmostEqual(45.465, self.mpv.position)
+
+    def test_clock_update_during_unconfirmed_seek_must_finish_normal_alignment(self):
+        goal = self.next_clock_target()
+        goal.update(Origin={'Member': 'primary', 'Seq': 8}, AnchorMs=60000)
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', return_value=True):
+            self.target(**goal)
+            self.assertEqual(('seeking', 1), (self.body['phase'], self.body['appliedRev']))
+        self.mpv.position = 60
+        goal.update(Rev=3, AnchorMs=60465)
+        self.target(**goal)
+        self.assertEqual(1, len(self.seek_calls()))
+        self.assertEqual((3, 60465), (self.body['appliedRev'], self.body['positionMs']))
+
     def test_clock_projection_on_slow_start_and_no_echo_repetition(self):
         self.mpv.paused = False
         self.invite()
