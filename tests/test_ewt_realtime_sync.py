@@ -792,6 +792,62 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertFalse(self.client.is_realtime_active)
         self.assertEqual([], self.mpv.commands)
 
+    def test_peer_selection_does_not_restore_the_old_speed_on_a_personal_file(self):
+        self.bind()
+        self.target(Rev=2, BaseRate=1.5)
+        old_playback = self.body['playbackId']
+        self.assertEqual(1.5, self.mpv.speed)
+        self.mpv.commands.clear()
+        self.mpv.media_title = 'own-video.mkv'
+        self.assertTrue(self.client.on_item_changed('other', 'other-source', self.mpv.snapshot()))
+        self.client.pump()
+        self.assertFalse(self.client.on_stop())
+        self.assertEqual([('stop', 'different_item', old_playback)],
+                         [(p['action'], p['reason'], p['playbackId']) for k, p in self.sent if k == MSG_INTENT])
+        self.assertEqual('idle', self.client.mode)
+        self.assertEqual(1.5, self.mpv.speed)
+        self.assertEqual([], self.mpv.commands)
+
+    def test_peer_source_change_with_same_title_keeps_speed_even_if_socket_closes_during_stop(self):
+        self.bind()
+        self.target(Rev=2, BaseRate=1.5)
+        self.mpv.commands.clear()
+
+        def disconnect(frame, **kwargs):
+            self.send(frame, **kwargs)
+            self.client.on_ws_disconnected(generation=1)
+            return False
+
+        with mock.patch.object(self.client, '_send_ws_message', side_effect=disconnect):
+            self.assertFalse(self.client.on_item_changed('ep1', 'another-source', self.mpv.snapshot()))
+        self.client.pump()
+        self.assertEqual(['different_item'], [p['reason'] for k, p in self.sent if k == MSG_INTENT])
+        self.assertEqual('idle', self.client.mode)
+        self.assertEqual(1.5, self.mpv.speed)
+        self.assertEqual([], self.mpv.commands)
+
+    def test_room_controlled_switch_keeps_ownership_of_its_inherited_speed(self):
+        self.bind()
+        self.target(Rev=2, BaseRate=1.5)
+
+        def load(**kwargs):
+            self.mpv.media_title = 'ep2.mkv'
+            return 'ms2'
+
+        self.switch.side_effect = load
+        self.target(Rev=3, MediaRev=3, ItemId='ep2', MediaSourceId='ms2', BaseRate=1.5, Hold='loading')
+        self.assertEqual(3, self.body['appliedRev'])
+        self.client.handle_message(MSG_REVOKE, WIRE['revoke'])
+        self.assertEqual(1., self.mpv.speed)
+        self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
+
+    def test_revoke_keeps_a_personal_rate_change_on_the_same_playback(self):
+        self.bind()
+        self.target(Rev=2, BaseRate=1.5)
+        self.mpv.speed = 1.25
+        self.client.handle_message(MSG_REVOKE, WIRE['revoke'])
+        self.assertEqual(1.25, self.mpv.speed)
+
     def test_explicit_first_peer_resync_loads_and_confirms_exact_media_once(self):
         self.invite()
         previous = self.body['playbackId']

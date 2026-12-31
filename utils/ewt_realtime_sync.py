@@ -565,6 +565,9 @@ class EwtRealtimeSyncClient:
                     data = dict(itemId=self.item_id, mediaSourceId=self.media_source_id,
                                 positionMs=s.ms if s else 0, paused=bool(s and s.paused))
                 else:
+                    # The peer already opened a personal file. Drop ownership
+                    # before sending stop, which may itself disconnect the socket.
+                    b.owned_rate = None
                     data = None
             if data is None:
                 sent = self._intent(b, 'stop', reason='different_item', playbackId=old_playback)
