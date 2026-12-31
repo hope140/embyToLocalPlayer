@@ -259,6 +259,7 @@ class RemoteControlClient:
         self._capabilities_attempt = 0
         self._last_snapshot = None
         self._snapshot_sample_seq = 0
+        self._committed_sample_seq = 0
         self._last_report_at = None
         self._last_snapshot_at = None
         self._last_position = None
@@ -864,6 +865,7 @@ class RemoteControlClient:
                             self.data.update({k: ep[k] for k in ('item_id', 'media_source_id', 'media_title',
                                               'file_path', 'basename', 'total_sec', 'media_path', 'stream_url') if k in ep})
                         self._last_snapshot = None
+                        self._committed_sample_seq = snap.get('_sample_seq', self._committed_sample_seq)
                         self._last_position = snap['position_sec']
                         self._last_pause = snap['is_paused']
                         self._last_playback_rate = snap.get('playback_rate', 1.0)
@@ -1495,6 +1497,19 @@ class RemoteControlClient:
                 snap['_sample_seq'] = self._snapshot_sample_seq
             return snap
 
+    def _episode_matches_session(self, ep):
+        if not isinstance(ep, dict):
+            return False
+        source = str(ep.get('media_source_id') or '').casefold()
+        if source != str(getattr(self.session_api, 'media_source_id', '') or '').casefold():
+            return False
+        # mpv selects the startup row by source. Its library ID can be the
+        # alternate version's ID while the browser retains the parent item.
+        if source and ep.get('is_start_file'):
+            return True
+        item = str(getattr(self.session_api, 'item_id', '') or '').casefold()
+        return item == str(ep.get('item_id') or '').casefold()
+
     def _snapshot_matches_current_media(self, snapshot):
         if not isinstance(snapshot, dict):
             return False
@@ -1504,10 +1519,8 @@ class RemoteControlClient:
         if not media_title:
             return not bool(expected_title or self.episodes_by_title)
         ep = self.episodes_by_title.get(media_title)
-        if ep and ep.get('item_id'):
-            current_item_id = str(getattr(self.session_api, 'item_id', '') or '')
-            if current_item_id and str(ep.get('item_id')).casefold() != current_item_id.casefold():
-                return False
+        if ep is not None and not self._episode_matches_session(ep):
+            return False
         if expected_title and media_title != expected_title:
             return False
         return True
@@ -1545,85 +1558,66 @@ class RemoteControlClient:
             playback_rate = 1.0
         if not playback_rate > 0:
             playback_rate = 1.0
-        if self._last_snapshot is None:
-            self.realtime_sync.on_local_snapshot(snapshot, now=now)
-            result = self._report(
-                'report_playing', position, paused, 'TimeUpdate', playback_rate,
-            )
-            if result:
-                self._last_snapshot = dict(snapshot)
-                self._last_position = position
-                self._last_pause = paused
-                self._last_playback_rate = playback_rate
-                self._last_report_at = now
-                self._last_snapshot_at = now
-                self._initial_playing_reported = True
-            else:
-                # Keep the initial state unset so a temporary HTTP failure
-                # retries Sessions/Playing instead of being misclassified as a
-                # later Progress update.
-                logger.info(
-                    'remote-control report method=report_playing '
-                    'status=failed retry=pending'
-                )
-            return result
-
+        # mpv may have advanced before even the first successful HTTP report.
+        # Check the committed identity, including after a remote switch or retry.
         media_title = snapshot.get('media_title')
-        if (media_title and media_title != self._last_snapshot.get('media_title')
-                and media_title in self.episodes_by_title):
-            if not self._switch_playback_item(media_title, position, paused, playback_rate):
+        ep = self.episodes_by_title.get(media_title) if media_title else None
+        switched = ep is not None and not self._episode_matches_session(ep)
+        seq = snapshot.get('_sample_seq')
+        if switched:
+            # IPC reads by the realtime worker alone do not supersede a report.
+            if isinstance(seq, int) and 0 < seq < self._committed_sample_seq:
                 return False
-            self._last_report_at = now
+            sample = dict(snapshot, position_sec=position, is_paused=paused, playback_rate=playback_rate)
+            if not self._switch_playback_item(ep, sample):
+                return False
+        else:
+            # A slow HTTP request must not delay a WebSocket input.
+            try:
+                self.realtime_sync.on_local_snapshot(snapshot, now=now)
+            except Exception:
+                pass
 
-        previous_position = self._last_position
-        previous_pause = self._last_pause
-        last_snapshot_at = self._last_snapshot_at if self._last_snapshot_at is not None else now
-        last_report_at = self._last_report_at if self._last_report_at is not None else now
-        elapsed_since_snapshot = max(0.0, now - last_snapshot_at)
-        elapsed_since_report = max(0.0, now - last_report_at)
-        expected = ((previous_position or 0.0)
-                    + (0.0 if previous_pause else elapsed_since_snapshot))
-        seeked = abs(position - expected) >= self.seek_threshold
-        pause_changed = paused != previous_pause
-        rate_changed = playback_rate != self._last_playback_rate
-        due = elapsed_since_report >= self.report_interval
-        event_name = 'TimeUpdate'
-        if pause_changed:
-            event_name = 'Pause' if paused else 'Unpause'
-        elif rate_changed:
-            event_name = 'PlaybackRateChange'
-        # Emit real-time WebSocket events before synchronous HTTP reporting so
-        # WAN progress latency cannot delay local seek/pause sync or widen the
-        # drift-reconcile race window.
-        try:
-            self.realtime_sync.on_local_snapshot(snapshot, now=now)
-        except Exception:
-            pass
-        if pause_changed or rate_changed or seeked or due or force:
-            result = self._report(
-                'report_progress', position, paused, event_name, playback_rate,
-            )
+        playing = self._last_snapshot is None
+        event = 'TimeUpdate' if playing else self._progress_event(position, paused, playback_rate, now, force)
+        result = False
+        if event:
+            method = 'report_playing' if playing else 'report_progress'
+            result = self._report(method, position, paused, event, playback_rate)
             if result:
                 self._last_report_at = now
+                if playing:
+                    self._initial_playing_reported = True
             else:
-                logger.info(
-                    'remote-control report method=report_progress '
-                    'status=failed retry=pending'
-                )
-        else:
-            result = False
-        self._last_snapshot = dict(snapshot)
+                logger.info(f'remote-control report method={method} status=failed retry=pending')
+        # A failed Playing must be retried without switching or announcing again.
+        if (switched or result) and isinstance(seq, int):
+            self._committed_sample_seq = max(self._committed_sample_seq, seq)
+        self._last_snapshot = None if playing and not result else dict(snapshot)
         self._last_position = position
         self._last_pause = paused
         self._last_playback_rate = playback_rate
         self._last_snapshot_at = now
         return result
 
+    def _progress_event(self, position, paused, playback_rate, now, force):
+        if paused != self._last_pause:
+            return 'Pause' if paused else 'Unpause'
+        if playback_rate != self._last_playback_rate:
+            return 'PlaybackRateChange'
+        if force or now - self._last_report_at >= self.report_interval:
+            return 'TimeUpdate'
+        elapsed = max(0.0, now - self._last_snapshot_at)
+        expected = self._last_position + (0.0 if self._last_pause else elapsed)
+        if abs(position - expected) >= self.seek_threshold:
+            return 'TimeUpdate'
+        return None
+
     def _report_snapshot(self, force=False, snapshot=None):
         with self._report_lock:
             if snapshot is None:
                 snapshot = self._snapshot()
-            return self.publish_snapshot(snapshot, force=force)
+            return self._publish_snapshot(snapshot, force=force)
 
     def _report(self, method_name, position, paused, event_name, playback_rate=1.0):
         with self._report_lock:
@@ -1667,7 +1661,7 @@ class RemoteControlClient:
                 )
                 return False
 
-    def _switch_playback_item(self, media_title, position, paused, playback_rate):
+    def _switch_playback_item(self, ep, snapshot):
         """Point the active Emby session at the newly playing playlist episode.
 
         mpv advances through etlp's playlist without ending the process, so the
@@ -1675,30 +1669,28 @@ class RemoteControlClient:
         Otherwise Emby keeps showing the previous episode with a moving
         position until playback stops.
         """
-        ep = self.episodes_by_title.get(media_title)
-        if not ep:
+        if not isinstance(ep, dict):
+            return False
+        item, source = ep.get('item_id'), ep.get('media_source_id')
+        # Passing None would keep a field from the previous episode.
+        if not all(type(value) in (str, int) and str(value).strip() for value in (item, source)):
             return False
         switch = getattr(self.session_api, 'switch_playback_item', None)
         if switch is None:
             return False
         try:
-            if switch(item_id=ep.get('item_id'), media_source_id=ep.get('media_source_id')) is False:
+            if switch(item_id=item, media_source_id=source) is False:
                 return False
         except Exception as exc:
-            logger.info(f'remote-control item switch failed: {str(exc)[:120]}')
+            logger.info(f'remote-control item switch failed error_type={type(exc).__name__}')
             return False
+        self._last_snapshot = None
         ws, generation = self._current_connection()
-        snapshot = {'position_sec': position, 'is_paused': paused, 'playback_rate': playback_rate,
-                    'media_title': media_title}
         try:
-            self.realtime_sync.on_item_changed(ep.get('item_id'), ep.get('media_source_id'),
-                                               snapshot=snapshot, ws=ws, generation=generation)
+            self.realtime_sync.on_item_changed(item, source, snapshot=snapshot, ws=ws, generation=generation)
         except Exception as exc:
             logger.info(f'remote-control item announcement failed error_type={type(exc).__name__}')
-        if not self._report('report_playing', position, paused, 'TimeUpdate', playback_rate):
-            self._last_snapshot = None  # retry Playing, without repeating the switch
-            return False
-        logger.info(f'remote-control switched item title_hash={_short_hash(media_title)}')
+        logger.info(f'remote-control switched item title_hash={_short_hash(snapshot["media_title"])}')
         return True
 
     def _report_stopped(self):

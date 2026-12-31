@@ -1203,6 +1203,7 @@ class RemoteControlClientTests(unittest.TestCase):
         self.assertEqual((data['action'], data['itemId'], data['mediaSourceId'], data['positionMs'], data['paused']),
                          ('select', '2', 'src-2', 52000, True))
         self.assertEqual(self.api.reports[-1][0], 'playing')
+        self.assertEqual([('switch_playback_item', '2', 'src-2')], self.api.calls)
 
     def test_realtime_local_snapshot_emits_before_synchronous_http_progress(self):
         self._start_realtime(True)
@@ -1275,6 +1276,32 @@ class RemoteControlClientTests(unittest.TestCase):
         self.assertTrue(self.client._report_snapshot())
         self.assertEqual((self.api.item_id, self.api.media_source_id), ('2', 's2'))
         self.assertEqual(self.api.reports[-1][0], 'playing')
+        self.assertEqual([('switch_playback_item', '2', 's2')], self.api.calls)
+        self.assertFalse(any(f['MessageType'] == 'WatchTogetherV2Intent' for f in self.ws.sent))
+
+    def test_older_sample_cannot_reverse_a_committed_remote_switch(self):
+        target = self._switch_fixture()
+        self.client.episodes_by_title['first'] = {'item_id': 'item-1', 'media_source_id': 'source-1'}
+        old = self.client._snapshot()
+        self.assertTrue(self.client.handle_message(target))
+        self.assertFalse(self.client.publish_snapshot(old, force=True))
+        self.assertTrue(self.client._report_snapshot())
+        self.assertEqual(('2', 's2'), (self.api.item_id, self.api.media_source_id))
+        self.assertEqual([('switch_playback_item', '2', 's2')], self.api.calls)
+        self.assertFalse(any(f['MessageType'] == 'WatchTogetherV2Intent' for f in self.ws.sent))
+
+    def test_independent_ipc_reads_do_not_supersede_a_report_or_its_retry(self):
+        self.client.episodes_by_title = {'EP2': {'item_id': 'item-2', 'media_source_id': 'source-2'}}
+        self.player.media_title = 'EP2'
+        snap = self.client._snapshot()
+        self.client._snapshot()
+        with mock.patch.object(self.api, 'report_playing', side_effect=TimeoutError) as report:
+            self.assertFalse(self.client.publish_snapshot(snap))
+            report.assert_called_once()
+        self.client._snapshot()
+        self.assertTrue(self.client.publish_snapshot(snap))
+        self.assertEqual([('switch_playback_item', 'item-2', 'source-2')], self.api.calls)
+        self.assertEqual('playing', self.api.reports[-1][0])
 
     def test_remote_switch_appends_outside_window_without_replacing_queue(self):
         self.assertTrue(self.client.handle_message(self._switch_fixture(append=True)))
@@ -1313,6 +1340,90 @@ class RemoteControlClientTests(unittest.TestCase):
         self.assertEqual(json.loads(self.ws.sent[-1]['Data'])['phase'], 'failed')
         self.assertIsNone(self.client._resolve_switch_episode('2', 'unavailable'))
 
+    def test_first_sample_already_on_next_episode_uses_verified_identity(self):
+        payloads = []
+
+        def capture(url, **kwargs):
+            payloads.append(kwargs['_json'])
+            return {}
+
+        api = EmbySessionApi({'scheme': 'http', 'netloc': 'media.test', 'item_id': '1',
+                              'media_source_id': 's1', 'play_session_id': 'session'}, request_func=capture)
+        client = RemoteControlClient(session_api=api, player=self.player, episodes_by_title={
+            'EP1': {'item_id': '1', 'media_source_id': 's1', 'is_start_file': True},
+            'EP2': {'item_id': '2', 'media_source_id': 's2'},
+        })
+        self.assertTrue(client.publish_snapshot({'position_sec': 0, 'media_title': 'EP2'}, now=0))
+        self.assertTrue(client.publish_snapshot({'position_sec': 10, 'media_title': 'EP2'}, now=10))
+        self.assertEqual([('2', 's2', 'session')] * 2,
+                         [(p['ItemId'], p['MediaSourceId'], p['PlaySessionId']) for p in payloads])
+        self.assertEqual(('2', 's2'), (client.realtime_sync.item_id, client.realtime_sync.media_source_id))
+
+    def test_retry_after_failed_start_rechecks_title_and_announces_before_http(self):
+        self.player.media_title = 'EP1'
+        self.client.episodes_by_title = {'EP2': {'item_id': 'item-2', 'media_source_id': 'source-2'}}
+        self._start_realtime(True)
+        with mock.patch.object(self.api, 'report_playing', side_effect=TimeoutError):
+            self.assertFalse(self.client._report_snapshot())
+        observed = []
+
+        def playing(**kwargs):
+            observed.append((self.api.item_id, self.api.media_source_id, len(self.ws.sent)))
+
+        self.api.report_playing = playing
+        self.player.media_title = 'EP2'
+        self.assertTrue(self.client._report_snapshot())
+        self.assertEqual([('item-2', 'source-2', 1)], observed)
+        self.assertEqual('select', json.loads(self.ws.sent[0]['Data'])['action'])
+        self.assertTrue(self.client._initial_playing_reported)
+
+    def test_startup_source_alias_preserves_session_and_control_identity(self):
+        self.client.episodes_by_title = {
+            'primary': {'item_id': 'variant', 'media_source_id': 'source-1', 'is_start_file': True},
+        }
+        snap = {'media_title': 'primary', 'position_sec': 2}
+        self.assertTrue(self.client.publish_snapshot(snap))
+        self.assertEqual([], self.api.calls)
+        self.assertEqual(('item-1', 'source-1'), (self.api.item_id, self.api.media_source_id))
+        self.assertEqual('item-1', self.client.realtime_sync.item_id)
+        self.assertTrue(self.client._snapshot_matches_current_media(snap))
+
+    def test_same_item_different_source_switches_before_initial_playing(self):
+        self.client.episodes_by_title = {'variant': {'item_id': 'item-1', 'media_source_id': 'source-2'}}
+        snap = {'media_title': 'variant', 'position_sec': 1}
+        self.assertFalse(self.client._snapshot_matches_current_media(snap))
+        self.assertTrue(self.client.publish_snapshot(snap))
+        self.assertEqual([('switch_playback_item', 'item-1', 'source-2')], self.api.calls)
+        self.assertEqual('source-2', self.client.realtime_sync.media_source_id)
+        self.assertTrue(self.client._snapshot_matches_current_media(snap))
+
+    def test_incomplete_cross_episode_mapping_cannot_mix_item_and_old_source(self):
+        self.client.episodes_by_title = {'EP2': {'item_id': 'item-2'}, 'EP3': {'media_source_id': 'source-3'}}
+        self.assertFalse(self.client.publish_snapshot({'position_sec': 0, 'media_title': 'EP2'}))
+        self.assertTrue(self.client.publish_snapshot({'position_sec': 10, 'media_title': 'EP1'}))
+        for title in ('EP2', 'EP3'):
+            self.assertFalse(self.client.publish_snapshot({'position_sec': 0, 'media_title': title}, force=True))
+        self.assertEqual([('playing', 10)], [(name, p['position_sec']) for name, p in self.api.reports])
+        self.assertEqual([], self.api.calls)
+        self.assertEqual(('item-1', 'source-1'), (self.api.item_id, self.api.media_source_id))
+
+    def test_episode_change_uses_one_playing_and_resets_progress_baseline(self):
+        for position, paused, speed, force in ((0, False, 1., False), (10.2, False, 1., False), (1, True, 1.5, True)):
+            with self.subTest(position=position, paused=paused):
+                api = FakeSessionApi()
+                client = RemoteControlClient(session_api=api, player=self.player, episodes_by_title={
+                    'EP2': {'item_id': 'item-2', 'media_source_id': 'source-2'},
+                })
+                self.assertTrue(client.publish_snapshot({'position_sec': 10, 'media_title': 'EP1'}, now=0))
+                snap = dict(position_sec=position, is_paused=paused, playback_rate=speed, media_title='EP2')
+                self.assertTrue(client.publish_snapshot(snap, force=force, now=.2))
+                self.assertEqual(['playing', 'playing'], [kind for kind, _ in api.reports])
+                self.assertEqual(dict(position_sec=position, is_paused=paused, playback_rate=speed,
+                                      event_name='TimeUpdate'), api.reports[-1][1])
+                self.assertFalse(client.publish_snapshot(snap, now=.4))
+                self.assertTrue(client.publish_snapshot(snap, force=True, now=.6))
+                self.assertEqual('progress', api.reports[-1][0])
+
     def test_media_title_change_switches_reported_item(self):
         client = RemoteControlClient(
             {'server': 'emby', 'remote_control_enabled': True},
@@ -1331,9 +1442,7 @@ class RemoteControlClientTests(unittest.TestCase):
         self.assertIn(('switch_playback_item', 'item-2', 'source-2'), self.api.calls)
         self.assertEqual(self.api.item_id, 'item-2')
         self.assertEqual(self.api.media_source_id, 'source-2')
-        # A fresh Playing for EP2 was reported; the position reset may also
-        # trigger an immediate Progress in the same publish.
-        self.assertIn('playing', [report[0] for report in self.api.reports])
+        self.assertEqual(['playing', 'playing'], [report[0] for report in self.api.reports])
 
         # Progress reports after the switch keep using the new item.
         self.assertTrue(client.publish_snapshot(
