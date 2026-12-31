@@ -259,6 +259,14 @@ class EwtRealtimeSyncClient:
                 if self._connection is None or (b and b is not self._binding):
                     return False
                 ws, generation = self._connection
+                if kind == MSG_REPORT and data['phase'] == 'released':
+                    # Commit the withdrawal with the sequence reservation so
+                    # a first target cannot start playback during the send.
+                    if b.target:
+                        return False
+                    self._release(stopped=True)
+                    if self._clock() >= b.expires:
+                        return False
                 if b:
                     b.seq += 1
                     data.update(roomId=b.room, inviteId=b.invite, epoch=b.epoch, seq=b.seq)
@@ -279,13 +287,13 @@ class EwtRealtimeSyncClient:
             except Exception:
                 return False
 
-    def _report(self, b):
+    def _report(self, b, *, withdraw=False):
         with self._writer:
             with self._lock:
                 if b is not self._binding:
                     return False
                 # Do not present a stale position as fresh during a long file load.
-                s = b.sample
+                s = None if withdraw else b.sample
                 if s and self._clock() - s.at >= LEASE:
                     s = None
                 goal = b.target
@@ -293,7 +301,7 @@ class EwtRealtimeSyncClient:
                                itemId=self.item_id, mediaSourceId=self.media_source_id,
                                mediaRev=goal.media_rev if b.failure and goal else b.loaded_rev,
                                receivedRev=goal.rev if goal else 0,
-                               appliedRev=b.applied, phase=b.phase,
+                               appliedRev=b.applied, phase='released' if withdraw else b.phase,
                                positionMs=s.ms if s else None, paused=s.paused if s else False,
                                buffering=bool(s and s.buffering), baseRate=b.rate, canSetRate=True,
                                sampleAgeMs=_milliseconds(self._clock() - s.at) if s else 0)
@@ -352,10 +360,17 @@ class EwtRealtimeSyncClient:
 
     def on_stop(self, reason='playback_stopped', ws=None, generation=None):
         with self._lock:
-            if not self._connected(ws, generation):
+            if not self._connected(ws, generation) or not self._binding:
                 return False
             b = self._binding
-        sent = bool(b and self._intent(b, 'stop', reason=reason))
+            waiting = b.target is None
+        if waiting:
+            sent = self._report(b, withdraw=True)
+            with self._lock:
+                if b is not self._binding:
+                    return sent
+            # A target arrived before we reserved the withdrawal.
+        sent = self._intent(b, 'stop', reason=reason)
         with self._lock:
             if b is self._binding:
                 self._release(stopped=True)

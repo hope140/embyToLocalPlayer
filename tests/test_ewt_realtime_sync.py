@@ -1048,6 +1048,84 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertEqual([MSG_INTENT], [k for k, p in self.sent])
         self.assertEqual('playback_stopped', self.body['reason'])
 
+    def test_stop_before_first_target_withdraws_observation_once(self):
+        self.invite(IsPrimary=True)
+        ready = self.body
+        self.now += 1
+        self.assertTrue(self.client.on_stop(generation=1))
+        self.assertEqual([MSG_REGISTER, MSG_REPORT, MSG_REPORT], [k for k, _ in self.sent])
+        self.assertEqual(dict(ready, seq=ready['seq'] + 1, clientSendMs=10000, phase='released',
+                              positionMs=None, paused=False), self.body)
+        self.assertEqual('idle', self.client.mode)
+        self.assertFalse(self.client.on_stop())
+        self.assertFalse(self.target(AnchorMs=45000))
+        self.assertEqual([], self.mpv.commands)
+
+    def test_stop_before_initial_sample_sends_only_release(self):
+        self.assertTrue(self.client.offer_message(MSG_INVITE, WIRE['invite']))
+        self.assertTrue(self.client.on_stop())
+        self.client.pump()
+        self.assertEqual([MSG_REGISTER, MSG_REPORT], [k for k, _ in self.sent])
+        self.assertEqual((1, '', 'released', None),
+                         (self.body['seq'], self.body['epoch'], self.body['phase'], self.body['positionMs']))
+        self.snapshot.assert_not_called()
+
+    def test_stop_cannot_withdraw_expired_or_wrong_generation_invite(self):
+        self.assertFalse(self.client.on_stop())
+        self.invite()
+        self.assertFalse(self.client.on_stop(generation=0))
+        self.assertEqual('binding', self.client.mode)
+        self.now += 30
+        self.assertFalse(self.client.on_stop())
+        self.assertEqual('idle', self.client.mode)
+        self.assertEqual([MSG_REGISTER, MSG_REPORT], [k for k, _ in self.sent])
+
+    def test_failed_withdrawal_does_not_retry_or_restore_the_invite(self):
+        self.invite()
+        with mock.patch.object(self.client, '_send_ws_message', side_effect=OSError) as send:
+            self.assertFalse(self.client.on_stop())
+            self.assertFalse(self.client.on_stop())
+            self.now += 2.5
+            self.assertFalse(self.client.on_ws_tick())
+            send.assert_called_once()
+        self.assertEqual('idle', self.client.mode)
+        self.assertFalse(self.target())
+
+    def test_target_before_withdrawal_reservation_uses_active_stop(self):
+        self.invite()
+        transmit = self.client._out
+
+        def activate(kind, data, b):
+            if kind == MSG_REPORT:
+                self.client.offer_message(MSG_TARGET, WIRE['target'])
+            return transmit(kind, data, b)
+
+        with mock.patch.object(self.client, '_out', side_effect=activate):
+            self.assertTrue(self.client.on_stop())
+        self.assertEqual([MSG_REGISTER, MSG_REPORT, MSG_INTENT], [k for k, _ in self.sent])
+        self.assertEqual(('stop', 'epoch1', 2), (self.body['action'], self.body['epoch'], self.body['seq']))
+        self.assertEqual('idle', self.client.mode)
+
+    def test_withdrawal_discards_late_target_and_preserves_reconnected_binding(self):
+        self.invite()
+        late = []
+
+        def reconnect(frame, **kwargs):
+            if frame['MessageType'] != MSG_REPORT or json.loads(frame['Data'])['phase'] != 'released':
+                return self.send(frame, **kwargs)
+            late.append(self.target(AnchorMs=45000))
+            self.client.on_ws_disconnected(generation=1)
+            self.client.on_ws_connected(generation=2)
+            self.client.offer_message(MSG_INVITE, dict(WIRE['invite'], InviteId='new'), generation=2)
+            return False
+
+        with mock.patch.object(self.client, '_send_ws_message', side_effect=reconnect):
+            self.assertFalse(self.client.on_stop(generation=1))
+        self.assertEqual([False], late)
+        self.assertEqual([], self.mpv.commands)
+        self.assertTrue(self.client.pump())
+        self.assertEqual(('new', 'ready'), (self.body['inviteId'], self.body['phase']))
+
     def test_expired_lease_discards_late_target(self):
         self.bind(paused=False)
         self.now += 10.1
