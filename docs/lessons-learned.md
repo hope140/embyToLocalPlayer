@@ -24,6 +24,7 @@
   等待位置、文件与暂停状态确认，避免提前切换 HTTP 和 WebSocket 身份。
   验证见 `test_remote_switch_exact_source_keeps_queue_and_confirms_loaded_state`。
 - 停播暂停在读取 mpv 属性或恢复倍速期间也可能过期。执行前再查截止时间和播放身份。新邀请即便随后撤回，也会让旧暂停失效。见 `test_slow_rate_restoration_cannot_pause_after_the_deadline` 和 `test_withdrawn_replacement_invitation_cannot_revive_an_old_pause`。
+- 批量通知既可能挤满 32 条播放器命令队列，也可能因每帧等待 50 毫秒而拖延后续控制。只把 `Playstate` 和 `GeneralCommand` 排入该队列，在执行时复核播放和连接身份。非空应用消息处理完心跳后继续读取，空闲和重连保留等待。`ForceKeepAlive` 不能代替对上一次 Ping 的响应。见 `test_receive_loop_drains_notifications_and_still_ticks_on_each_frame` 和 `test_force_keepalive_does_not_acknowledge_an_outstanding_ping`。
 
 ## 3. 自然播放进度不是手动 Seek
 
