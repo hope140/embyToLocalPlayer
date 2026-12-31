@@ -37,6 +37,7 @@
 - V2 采样延迟时，即使没有缓冲信号，画面停住或慢速前进也会落后于预计位置。
   判断回拖还需要当前进度小于上次实测进度。验证见
   `test_delayed_sample_with_stalled_or_slow_progress_is_not_a_seek`。
+- 房间版本递增也可能来自校时。连续播放中若相邻两版的成员来源、正整数操作序号和实际媒体均未改变，先检查本地未上报的输入。确认没有在途命令且位置已在落点容差内时，保留实测进度并渐进纠偏。见 `test_continuous_clock_update_confirms_real_position_and_uses_local_speed` 和 `test_clock_update_cannot_replace_unobserved_user_actions`。
 
 - 房间正在播放且等待缓冲时，本端若仍在填充缓存，应继续报告实际状态，避免自动定位或暂停。
   恢复后要区分迟到的等待消息与服务端收到恢复报告后仍然要求等待的情况。
