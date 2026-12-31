@@ -5,9 +5,9 @@ import urllib.parse
 from utils.configs import configs, MyLogger
 from utils.prefetch import prefetch_http_range
 from utils.emby_api_thin import EmbyApiThin
-from utils.net_tools import (get_redirect_url, realtime_playing_request_sender,
+from utils.net_tools import (ETLP_USER_AGENT, get_redirect_url, realtime_playing_request_sender,
                              update_server_playback_progress, check_miss_runtime_start_sec)
-from utils.players import mpv_player_start, playlist_add_mpv, stop_sec_mpv
+from utils.players import _register_mpv_chapter_data, mpv_player_start, playlist_add_mpv, stop_sec_mpv
 from utils.tools import preheat_local_media_paths
 from utils.remote_control_client import RemoteControlClient
 
@@ -331,83 +331,131 @@ class PrefetchManager(BaseInit):
             last_is_paused = is_paused
             time.sleep(1)
 
+    def _redirect_playlist(self, mpv):
+        """Snapshot the playing entry and queue order without retaining mutable IPC rows."""
+        if self.playing_feedback_stop_event.is_set() or self.player_kwargs.get('mpv') is not mpv:
+            return None
+        rows = mpv.command('get_property', 'playlist')
+        if not rows or self.playing_feedback_stop_event.is_set() or self.player_kwargs.get('mpv') is not mpv:
+            return None
+        playing = [i for i, row in enumerate(rows) if row.get('playing')]
+        if len(playing) != 1 or any(row.get('current') and not row.get('playing') for row in rows):
+            return None
+        return playing[0], tuple((row.get('id'), row['filename']) for row in rows)
+
+    def _redirect_candidate(self, mpv, key, next_key):
+        """Capture the same Emby pair, command and mpv queue on both sides of a slow lookup."""
+        ep, next_ep = self.playlist_data.get(key), self.playlist_data.get(next_key)
+        if (not ep or not next_ep or ep.get('use_strm_cd2_url') or next_ep.get('use_strm_cd2_url')
+                or getattr(mpv, '_etlp_positions_ready', True) is False):
+            return None
+        current_url = ep.get('redirect_url') or ep['media_path']
+        if ep.get('is_start_file'):
+            current_url = getattr(mpv, '_etlp_startup_media_path', None) or self.data['stream_url']
+        url = next_ep.get('stream_url', '')
+        if (not current_url.startswith(('http://', 'https://')) or not url.startswith(('http://', 'https://'))
+                or url != next_ep.get('media_path') or url == current_url):
+            return None
+        template = tuple(next_ep.get('mpv_cmd') or ())
+        if (len(template) not in (4, 5) or template[:3] != ('loadfile', url, 'append')
+                or (len(template) == 5 and str(template[3]) != '-1') or not isinstance(template[-1], str)):
+            return None
+        before = self._redirect_playlist(mpv)
+        if not before:
+            return None
+        current, rows = before
+        titles = getattr(mpv, 'mpv_playlist_titles', None)
+        if (current + 1 >= len(rows) or rows[current][1] != current_url or rows[current + 1][1] != url
+                or (titles and list(titles[current:current + 2]) != [key, next_key])):
+            return None
+        media = tuple((item.get('item_id'), item.get('media_source_id')) for item in (ep, next_ep))
+        return before, template, media
+
+    def _replace_redirect(self, mpv, before, command, next_ep):
+        current, rows = before
+        index = current + 1
+        modern = len(command) == 5
+        if modern:
+            command[2:4] = ['insert-at', str(index)]
+
+        # Only titles are reliable while an extra item is in the playlist.
+        mpv._etlp_positions_ready = False
+        mpv._etlp_playlist_epoch = object()
+        expected = None
+        try:
+            result = mpv.command(*command)
+            loaded = self._redirect_playlist(mpv)
+            if not loaded or loaded[0] != current or len(loaded[1]) != len(rows) + 1:
+                return
+            slot = index if modern else len(rows)
+            added = loaded[1][slot]
+            if added[1] != command[1] or loaded[1][:slot] + loaded[1][slot + 1:] != rows:
+                return
+            if isinstance(result, dict) and result.get('playlist_entry_id', added[0]) != added[0]:
+                return
+            if not modern:
+                mpv.command('playlist-move', slot, index)
+                if self._redirect_playlist(mpv) != (current, rows[:index] + (added,) + rows[index:]):
+                    return
+            expected = rows[:index] + (added,) + rows[index + 1:]
+            mpv.command('playlist-remove', index + 1)
+        finally:
+            final = self._redirect_playlist(mpv)
+            if final and final[1] in (rows, expected):
+                if final[1] == expected:
+                    next_ep['redirect_url'] = command[1]
+                    _register_mpv_chapter_data(mpv, next_ep, command[1])
+                mpv._etlp_positions_ready = True
+
     def redirect_next_ep_loop(self):
         mpv = self.player_kwargs.get('mpv')
-        stream_netloc = urllib.parse.urlparse(self.data['stream_url']).netloc
-        if not mpv or not configs.check_str_match(stream_netloc, 'dev', 'redirect_check_host', log=False):
+        if not mpv or len(self.playlist_data) < 2 or self.data.get('use_strm_cd2_url'):
             return
-        if len(self.playlist_data) == 1:
+        host = self.data.get('_redirect_check_host') or urllib.parse.urlparse(self.data['stream_url']).netloc
+        if not configs.check_str_match(host, 'dev', 'redirect_check_host', log=False):
             return
-
-        done_list = []
+        prefix = ''
+        if configs.check_str_match(self.data['netloc'], 'dev', 'stream_prefix', log=False):
+            prefix = configs.ini_str_split('dev', 'stream_prefix')[0].strip('/')
+        keys = tuple(self.playlist_data)
+        start = next((i for i, key in enumerate(keys) if self.playlist_data[key].get('is_start_file')), 0)
+        following = dict(zip(keys[start:], keys[start + 1:]))
+        done = set()
         while not self.playing_feedback_stop_event.is_set():
             for key, stop_sec in self.playlist_time.copy().items():
-                ep = self.playlist_data.get(key)
-                if not ep:
+                if not stop_sec or key in done or key not in following:
                     continue
-                if not ep['media_path'].startswith('http'):
-                    return
-                if not key or not stop_sec or key in done_list:
+                total = self.playlist_data.get(key, {}).get('total_sec')
+                if not total or (total != 86400 and stop_sec < total * 0.5):
                     continue
-                if stop_sec / ep['total_sec'] < 0.5 and ep['total_sec'] != 86400:
-                    continue
-                # mix_sO 可能造成 index 重复
-                # next_ep = [e for e in self.playlist_data.values() if e['index'] == ep['index'] + 1]
-                # 字典目前保持插入顺序
-                # playlist_data 条目数量可能大于实际数量。(目前 mpv 不会)
-                list_playlist_data = list(self.playlist_data.values())
-                if ep == list_playlist_data[-1]:
-                    break
-                start_file_index = next((i for i, row in enumerate(list_playlist_data)
-                                         if row.get('is_start_file')), 0)
-                next_ep_index = list_playlist_data.index(ep) + 1
-                if next_ep_index <= start_file_index:
-                    logger.info(f'redirect_next_ep: not support pre ep, skip {next_ep_index}')
-                    done_list.append(key)
-                    continue
-                next_ep_key = list(self.playlist_data.keys())[next_ep_index]
-                next_ep = list_playlist_data[next_ep_index]
+                next_key = following[key]
                 try:
-                    playlist = mpv.command('get_property', 'playlist')
-                except Exception:
-                    logger.info('redirect_next_ep: mpv exception found, exit')
+                    candidate = self._redirect_candidate(mpv, key, next_key)
+                    if not candidate:
+                        continue
+                    done.add(key)
+                    before, template, _ = candidate
+                    url = template[1]
+                    wrapper = prefix if url.startswith(prefix) else ''
+                    source = url[len(wrapper):]
+                    if not source.startswith(('http://', 'https://')):
+                        continue
+                    resolved = get_redirect_url(source, follow_redirect=True)
+                    if (self.playing_feedback_stop_event.is_set() or resolved == source
+                            or not resolved.startswith(('http://', 'https://'))):
+                        continue
+                    target = wrapper + resolved
+                    if (any(path == target for _, path in before[1])
+                            or self._redirect_candidate(mpv, key, next_key) != candidate):
+                        continue
+                    command = list(template)
+                    command[1] = target
+                    if not wrapper:
+                        command[-1] = ','.join(filter(None, (command[-1], 'user-agent=' + ETLP_USER_AGENT)))
+                    self._replace_redirect(mpv, before, command, self.playlist_data[next_key])
+                except Exception as exc:
+                    logger.info(f'redirect_next_ep: stopped error_type={type(exc).__name__}')
                     return
-                ne_url = next_ep['stream_url']
-                cu_url = ep['stream_url']
-                cu_re_url = self.data['stream_url'] if ep['file_path'] == self.data['file_path'] \
-                    else ep.get('redirect_url', '')
-                cu_mpv_list = [i for i in playlist if i.get('playing')
-                               and i['filename'] in (cu_url, cu_re_url)]
-                if not cu_mpv_list:
-                    logger.info('redirect_next_ep: mpv cur playing filename not match playlist_data, may need check')
-                    # 可能是起播时，集进度超50，在未获取重定向就进入下一集了。导致 stop_sec_dict 有未完成的条目，未进入 done_list。
-                    done_list.append(key)
-                    continue
-                cu_mpv_index = playlist.index(cu_mpv_list[0])
-                if cu_mpv_index == (len(playlist) - 1):
-                    return
-                if playlist[cu_mpv_index + 1]['filename'] != ne_url:
-                    logger.info('redirect_next_ep: mpv next filename not match playlist_data, may need check')
-                    continue
-                mpv_cmd = next_ep.get('mpv_cmd')
-                if not mpv_cmd:
-                    continue
-                if configs.check_str_match(self.data['netloc'], 'dev', 'stream_prefix', log=False):
-                    stream_prefix = configs.ini_str_split('dev', 'stream_prefix')[0].strip('/')
-                    ne_re_url = get_redirect_url(ne_url.replace(stream_prefix, ''), follow_redirect=True)
-                    ne_re_url = f'{stream_prefix}{ne_re_url}'
-                else:
-                    ne_re_url = get_redirect_url(ne_url, follow_redirect=True)
-                mpv_cmd[1] = ne_re_url
-                try:
-                    mpv.command(*mpv_cmd)
-                    mpv.command('playlist-move', len(playlist), cu_mpv_index + 1)
-                    mpv.command('playlist-remove', cu_mpv_index + 2)
-                except Exception:
-                    logger.info('redirect_next_ep: mpv exception found, exit')
-                    return
-                self.playlist_data[next_ep_key]['redirect_url'] = ne_re_url
-                done_list.append(key)
             self.playing_feedback_stop_event.wait(5)
 
     def prefetch_next_ep_loop(self):

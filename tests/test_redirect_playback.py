@@ -1,10 +1,11 @@
 import io
+import threading
 import unittest
 import urllib.error
 from unittest import mock
 
 from tests.test_players import _FakeMpv
-from utils import data_parser, net_tools, players
+from utils import data_parser, net_tools, player_manager, players
 
 
 ORIGIN = 'https://origin.test/video/episode one.mkv?session=PRIVATE'
@@ -12,9 +13,11 @@ REDIRECT = 'https://cdn.test/live.mkv?signature=SIGNED'
 PREFIX = 'https://relay.test/proxy?url='
 
 
-def parse_playback(*, resolved=REDIRECT, enabled=True, prefix=False):
+def parse_playback(*, resolved=REDIRECT, enabled=True, prefix=False, direct=False):
     source = dict(Id='s1', ItemId='1', Path='/media/episode.mkv', Container='mkv',
                   MediaStreams=[], RunTimeTicks=3600 * 10**7)
+    if direct:
+        source.update(Path='https://strm.test/episode.mkv', Container='strm')
     received = {
         'extraData': {'mainEpInfo': {'Id': '1', 'Type': 'Movie', 'Path': source['Path']}},
         'ApiClient': {'_serverAddress': 'https://origin.test', '_serverVersion': '4.10.0.40'},
@@ -26,7 +29,7 @@ def parse_playback(*, resolved=REDIRECT, enabled=True, prefix=False):
     }
 
     def match(host, section, key, **kwargs):
-        return {'redirect_check_host': enabled, 'stream_prefix': prefix}.get(key, False)
+        return {'redirect_check_host': enabled, 'stream_prefix': prefix, 'strm_direct_host': direct}.get(key, False)
 
     with mock.patch.object(data_parser, 'show_version_info'), \
             mock.patch.object(data_parser, 'main_ep_to_title', return_value='Episode'), \
@@ -146,3 +149,230 @@ class RedirectStartupTests(unittest.TestCase):
                 self.assertEqual(path or data['media_path'], args[1])
                 self.assertNotIn('--{', args)
                 self.assertFalse(any(a.startswith('--user-agent=') for a in args))
+
+
+NEXT = 'https://origin.test/next.mkv'
+RESOLVED_NEXT = 'https://cdn.test/next.mkv?signature=SIGNED'
+
+
+class _Queue(_FakeMpv):
+    def __init__(self, current, following):
+        super().__init__(current)
+        self.rows = [dict(id=1, filename=current, playing=True, current=True),
+                     dict(id=2, filename=following), dict(id=3, filename='last.mkv')]
+        self.mpv_playlist_titles = ['first', 'next', 'last']
+        self._etlp_positions_ready = True
+        self._etlp_startup_media_path = current
+        self.writes = []
+        self.ready_at_write = []
+        self.after_write = None
+
+    def command(self, name, *args):
+        if (name, *args) == ('get_property', 'playlist'):
+            return [row.copy() for row in self.rows]
+        self.writes.append((name, *args))
+        self.ready_at_write.append(self._etlp_positions_ready)
+        if name == 'loadfile':
+            index = int(args[2]) if args[1] == 'insert-at' else len(self.rows)
+            self.rows.insert(index, dict(id=4, filename=args[0]))
+        elif name == 'playlist-move':
+            self.rows.insert(args[1], self.rows.pop(args[0]))
+        elif name == 'playlist-remove':
+            self.rows.pop(args[0])
+        if self.after_write:
+            self.after_write(name)
+
+
+def queued_playback(*, modern=True, redirected=False, prefix=False):
+    data, _, _ = parse_playback(resolved=REDIRECT if redirected else None, prefix=prefix)
+    url = (PREFIX if prefix else '') + NEXT
+    command = ['loadfile', url, 'append'] + (['-1'] if modern else []) + ['force-media-title="next",start=0']
+    mpv = _Queue(data['media_path'], url)
+    manager = player_manager.PrefetchManager.__new__(player_manager.PrefetchManager)
+    manager.data = data
+    manager.player_kwargs = {'mpv': mpv}
+    manager.playing_feedback_stop_event = threading.Event()
+    manager.playlist_time = {'first': 60}
+    manager.playlist_data = {
+        'first': dict(file_path=data['file_path'], media_path=data['media_path'], stream_url=data['stream_url'],
+                      total_sec=100, is_start_file=True),
+        'next': dict(file_path='next.mkv', media_path=url, stream_url=url, total_sec=100, item_id='next',
+                     mpv_cmd=command, chapters=[{'title': 'Opening', 'time': 0}]),
+        'last': dict(file_path='last.mkv', media_path='last.mkv', total_sec=100),
+    }
+    return manager, mpv, command
+
+
+def run_redirect(manager, resolve=None, *, prefix=False, enabled=True):
+    def match(host, section, key, **kwargs):
+        return enabled and {'redirect_check_host': host == 'origin.test', 'stream_prefix': prefix}.get(key, False)
+
+    stop = manager.playing_feedback_stop_event
+    with mock.patch.object(stop, 'wait', side_effect=lambda _: stop.set()), \
+            mock.patch.object(player_manager.configs, 'check_str_match', side_effect=match), \
+            mock.patch.object(player_manager.configs, 'ini_str_split', return_value=[PREFIX]), \
+            mock.patch.object(player_manager, 'get_redirect_url', side_effect=resolve,
+                              return_value=RESOLVED_NEXT) as lookup:
+        manager.redirect_next_ep_loop()
+    return lookup
+
+
+class RedirectQueueTests(unittest.TestCase):
+    def test_direct_strm_uses_pre_lookup_host_as_the_rule_input(self):
+        data, lookup, _ = parse_playback(direct=True)
+        lookup.assert_called_once_with('https://strm.test/episode.mkv')
+        self.assertEqual('strm.test', data['_redirect_check_host'])
+        self.assertEqual(REDIRECT, data['media_path'])
+
+    def test_redirected_first_file_keeps_original_host_rule(self):
+        manager, mpv, _ = queued_playback(redirected=True)
+        lookup = run_redirect(manager)
+        lookup.assert_called_once_with(NEXT, follow_redirect=True)
+        self.assertEqual(RESOLVED_NEXT, mpv.rows[1]['filename'])
+
+    def test_new_and_old_loadfile_retarget_only_the_next_episode(self):
+        agent = net_tools.requests_urllib(NEXT, req_only=True).get_header('User-agent')
+        for modern in (True, False):
+            with self.subTest(modern=modern):
+                manager, mpv, command = queued_playback(modern=modern)
+                original = command.copy()
+                run_redirect(manager)
+                self.assertEqual(original, command)
+                load = ('loadfile', RESOLVED_NEXT, 'insert-at', '1') if modern else ('loadfile', RESOLVED_NEXT, 'append')
+                self.assertEqual((*load, original[-1] + ',user-agent=' + agent), mpv.writes[0])
+                self.assertEqual([1, 4, 3], [row['id'] for row in mpv.rows])
+                self.assertEqual(['first', 'next', 'last'], mpv.mpv_playlist_titles)
+                self.assertTrue(mpv._etlp_positions_ready)
+                self.assertFalse(any(mpv.ready_at_write))
+                self.assertEqual(RESOLVED_NEXT, manager.playlist_data['next']['redirect_url'])
+                self.assertEqual([{'title': 'Opening', 'time': 0.0}],
+                                 players._lookup_mpv_chapter_data(mpv, RESOLVED_NEXT))
+
+    def test_unmodified_target_disabled_host_and_local_or_cd2_paths_do_not_touch_queue(self):
+        for case in ('same', 'disabled', 'local', 'cd2', 'prepending'):
+            with self.subTest(case=case):
+                manager, mpv, cmd = queued_playback()
+                if case == 'local':
+                    manager.playlist_data['next']['media_path'] = 'local.mkv'
+                if case == 'cd2':
+                    manager.playlist_data['next']['use_strm_cd2_url'] = True
+                if case == 'prepending':
+                    mpv._etlp_positions_ready = False
+                lookup = run_redirect(manager, lambda url, **_: url, enabled=case != 'disabled')
+                self.assertEqual(int(case == 'same'), lookup.call_count)
+                self.assertFalse(mpv.writes)
+                self.assertEqual(NEXT, cmd[1])
+                self.assertNotIn('redirect_url', manager.playlist_data['next'])
+
+    def test_old_loadfile_without_entry_ids_preserves_preceding_items(self):
+        manager, mpv, _ = queued_playback(modern=False)
+        mpv.rows.insert(0, dict(filename='previous.mkv'))
+        mpv.mpv_playlist_titles.insert(0, 'previous')
+        for row in mpv.rows:
+            row.pop('id', None)
+        run_redirect(manager)
+        self.assertEqual(['previous.mkv', manager.data['media_path'], RESOLVED_NEXT, 'last.mkv'],
+                         [row['filename'] for row in mpv.rows])
+        self.assertEqual([('playlist-move', 4, 2), ('playlist-remove', 3)], mpv.writes[1:])
+
+    def test_mismatched_loadfile_receipt_cannot_authorize_removal(self):
+        manager, mpv, _ = queued_playback()
+        original = mpv.command
+
+        def wrong_receipt(name, *args):
+            result = original(name, *args)
+            return {'playlist_entry_id': 99} if name == 'loadfile' else result
+
+        mpv.command = wrong_receipt
+        run_redirect(manager)
+        self.assertEqual(['loadfile'], [op[0] for op in mpv.writes])
+        self.assertNotIn('redirect_url', manager.playlist_data['next'])
+
+    def test_wrapped_target_keeps_prefix_without_overriding_the_relays_agent(self):
+        manager, mpv, cmd = queued_playback(prefix=True)
+        lookup = run_redirect(manager, prefix=True)
+        lookup.assert_called_once_with(NEXT, follow_redirect=True)
+        self.assertEqual(PREFIX + RESOLVED_NEXT, mpv.rows[1]['filename'])
+        self.assertEqual(PREFIX + NEXT, cmd[1])
+        self.assertNotIn('user-agent=', mpv.writes[0][-1])
+
+    def test_late_lookup_after_stop_reorder_replacement_or_transition_does_not_write(self):
+        for change in ('stop', 'switch', 'transition', 'reorder', 'same-url-new-id', 'other-player',
+                       'other-command', 'other-source', 'other-titles', 'prepending'):
+            with self.subTest(change=change):
+                manager, mpv, cmd = queued_playback()
+
+                def delayed(*args, **kwargs):
+                    if change == 'stop':
+                        manager.playing_feedback_stop_event.set()
+                    elif change in ('switch', 'transition'):
+                        mpv.rows[0]['current'] = False
+                        mpv.rows[1]['current'] = True
+                        if change == 'switch':
+                            mpv.rows[0]['playing'] = False
+                            mpv.rows[1]['playing'] = True
+                    elif change == 'reorder':
+                        mpv.rows[1], mpv.rows[2] = mpv.rows[2], mpv.rows[1]
+                    elif change == 'same-url-new-id':
+                        mpv.rows[1]['id'] = 9
+                    elif change == 'other-player':
+                        manager.player_kwargs['mpv'] = None
+                    elif change == 'other-command':
+                        manager.playlist_data['next']['mpv_cmd'] = ['loadfile', 'different']
+                    elif change == 'other-source':
+                        manager.playlist_data['next']['media_source_id'] = 'changed'
+                    elif change == 'other-titles':
+                        mpv.mpv_playlist_titles[1] = 'other'
+                    elif change == 'prepending':
+                        mpv._etlp_positions_ready = False
+                    return RESOLVED_NEXT
+
+                run_redirect(manager, delayed).assert_called_once()
+                self.assertFalse(mpv.writes)
+                self.assertEqual(NEXT, cmd[1])
+                self.assertNotIn('redirect_url', manager.playlist_data['next'])
+
+    def test_changed_queue_after_insertion_never_removes_an_unverified_item(self):
+        for modern, trigger in ((True, 'loadfile'), (False, 'loadfile'), (False, 'playlist-move')):
+            with self.subTest(modern=modern, trigger=trigger):
+                manager, mpv, _ = queued_playback(modern=modern)
+
+                def mutate(name):
+                    if name == trigger:
+                        mpv.rows.insert(1, dict(id=7, filename='external'))
+
+                mpv.after_write = mutate
+                run_redirect(manager)
+                self.assertNotIn('playlist-remove', [op[0] for op in mpv.writes])
+                self.assertNotIn('redirect_url', manager.playlist_data['next'])
+                self.assertFalse(mpv._etlp_positions_ready)
+
+    def test_failed_insert_does_not_remove_original_or_disable_stable_positions(self):
+        manager, mpv, _ = queued_playback()
+        original = mpv.command
+
+        def fail(name, *args):
+            if name == 'loadfile':
+                raise OSError('failed')
+            return original(name, *args)
+
+        mpv.command = fail
+        run_redirect(manager)
+        self.assertEqual([1, 2, 3], [row['id'] for row in mpv.rows])
+        self.assertTrue(mpv._etlp_positions_ready)
+        self.assertNotIn('redirect_url', manager.playlist_data['next'])
+
+    def test_sample_spanning_a_queue_edit_is_credited_by_title_only(self):
+        _, mpv, _ = queued_playback()
+
+        def read(name, field):
+            if field == 'playlist-current-pos':
+                mpv._etlp_playlist_epoch = object()
+                return 2
+            return {'media-title': 'next', 'time-pos': 22, 'speed': 1}.get(field)
+
+        mpv.command = read
+        with mock.patch.object(players.time, 'sleep', side_effect=OSError('end playback')):
+            observed, _ = players.stop_sec_mpv(mpv, stop_sec_only=False)
+        self.assertEqual({'next': 22}, observed)
+        self.assertEqual({}, mpv.mpv_stop_sec_by_pos)

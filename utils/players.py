@@ -744,7 +744,7 @@ def playlist_add_mpv(mpv: MPV, data, eps_data=None, limit=10):
                 mpv_cmd = ['loadfile', ep['media_path'], 'insert-at', '0', options]
             else:
                 mpv_cmd = ['loadfile', ep['media_path'], 'append', '-1', options]
-            logger.debug(options)
+            logger.debug('mpv playlist entry prepared')
             if not new_loadfile_cmd:
                 del mpv_cmd[-2]
                 if insert:
@@ -823,6 +823,7 @@ def stop_sec_mpv(mpv: MPV, stop_sec_only=True, positions=None, **_):
 
     while True:
         try:
+            playlist_epoch = getattr(mpv, '_etlp_playlist_epoch', None)
             positions_ready = getattr(mpv, '_etlp_positions_ready', True)
             media_title = mpv.command('get_property', 'media-title')
             tmp_sec = mpv.command('get_property', 'time-pos')
@@ -840,7 +841,8 @@ def stop_sec_mpv(mpv: MPV, stop_sec_only=True, positions=None, **_):
                 if not stop_sec_only:
                     name_stop_sec_dict[media_title] = tmp_sec
                     try:
-                        if positions_ready:
+                        if (positions_ready and getattr(mpv, '_etlp_positions_ready', True)
+                                and playlist_epoch is getattr(mpv, '_etlp_playlist_epoch', None)):
                             mpv.mpv_stop_sec_by_pos[int(mpv_pos)] = tmp_sec
                     except (TypeError, ValueError):
                         pass
