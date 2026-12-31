@@ -149,6 +149,38 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertEqual('ready', self.body['phase'])
         self.assertEqual(1, sum(k == MSG_REGISTER for k, p in self.sent))
 
+    def test_unanswered_invite_stops_reports_after_thirty_seconds_even_if_repeated(self):
+        self.invite()
+        for step in range(1, 1441):
+            self.now += 2.5
+            if step == 11:
+                self.client.offer_message(MSG_INVITE, WIRE['invite'])
+            self.client.on_ws_tick()
+        self.assertEqual(12, sum(k == MSG_REPORT for k, _ in self.sent))
+        self.assertEqual('idle', self.client.mode)
+        self.assertFalse(self.target(AnchorMs=45000))
+        self.assertEqual([], self.mpv.commands)
+
+    def test_first_target_at_invite_deadline_is_rejected_before_next_tick(self):
+        self.invite()
+        self.now += 30
+        self.assertFalse(self.target(AnchorMs=45000))
+        self.assertFalse(self.client.on_ws_tick())
+        self.assertEqual('idle', self.client.mode)
+        self.assertEqual([], self.mpv.commands)
+
+    def test_new_invite_restarts_window_then_uses_normal_target_lease(self):
+        self.invite()
+        self.now += 29
+        self.assertTrue(self.invite(InviteId='i2'))
+        self.now += 29.99
+        self.assertFalse(self.target())
+        self.assertTrue(self.target(InviteId='i2', EchoReportSeq=0))
+        self.assertTrue(self.client.is_realtime_active)
+        self.now += 10
+        self.assertFalse(self.client.on_ws_tick())
+        self.assertEqual('idle', self.client.mode)
+
     def test_wrong_room_invite_generation_or_epoch_never_executes(self):
         self.bind()
         for bad in [dict(RoomId='bad'), dict(Epoch='old'), dict(InviteId='old'),
@@ -188,6 +220,97 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertEqual(3, self.body['appliedRev'])
         self.assertEqual(80, self.mpv.position)
         self.assertEqual([], self.seek_calls())
+
+    def test_failed_seek_send_releases_binding_and_never_replays_input(self):
+        self.bind()
+        with mock.patch.object(self.client, '_send_ws_message', return_value=False) as send:
+            self.assertFalse(self.observe(position=180))
+            send.assert_called_once()
+        self.assertEqual('idle', self.client.mode)
+        self.now += 2.5
+        self.assertFalse(self.client.on_ws_tick())
+        self.assertFalse(self.target(Rev=2, AnchorMs=45000))
+        self.assertEqual(180, self.mpv.position)
+        self.assertTrue(self.invite(InviteId='i2'))
+        self.assertTrue(self.target(InviteId='i2', AnchorMs=180000))
+        self.assertEqual([MSG_REPORT, MSG_REPORT], [k for k, _ in self.sent])
+        self.assertEqual([], self.mpv.commands)
+
+    def test_send_exception_keeps_user_pause_and_restores_owned_speed(self):
+        self.bind(paused=False, speed=1.5)
+        self.mpv.position = 120.4
+        self.target(BaseRate=1.5, Intent='play')
+        self.assertAlmostEqual(1.44, self.mpv.speed)
+        with mock.patch.object(self.client, '_send_ws_message', side_effect=OSError):
+            self.assertFalse(self.observe(paused=True))
+        self.client.pump()
+        self.assertEqual('idle', self.client.mode)
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual(1.5, self.mpv.speed)
+
+    def test_old_send_failure_cannot_release_replacement_invitation(self):
+        self.bind()
+
+        def replace_invite(frame, **kwargs):
+            self.client.offer_message(MSG_INVITE, dict(WIRE['invite'], InviteId='replacement'))
+            return False
+
+        with mock.patch.object(self.client, '_send_ws_message', side_effect=replace_invite):
+            self.assertFalse(self.observe(position=180))
+        self.assertTrue(self.client.pump())
+        self.assertEqual('replacement', self.body['inviteId'])
+        self.assertTrue(self.target(InviteId='replacement', AnchorMs=180000))
+
+    def test_failed_send_after_reconnect_cannot_release_new_binding(self):
+        self.bind()
+
+        def reconnect(frame, **kwargs):
+            if frame['MessageType'] != MSG_INTENT:
+                return self.send(frame, **kwargs)
+            self.client.on_ws_disconnected(generation=1)
+            self.client.on_ws_connected(generation=2)
+            self.client.offer_message(MSG_INVITE, WIRE['invite'], generation=2)
+            raise OSError()
+
+        with mock.patch.object(self.client, '_send_ws_message', side_effect=reconnect):
+            self.assertFalse(self.observe(position=180))
+        self.assertTrue(self.client.pump())
+        self.assertTrue(self.client.handle_message(MSG_TARGET, WIRE['target'], generation=2))
+        self.assertTrue(self.client.is_realtime_active)
+
+    def test_lost_report_does_not_abort_or_confirm_a_slow_successful_intent(self):
+        self.bind()
+        self.assertTrue(self.observe(position=180))
+        pending = self.body['seq']
+        self.now += 2.5
+        with mock.patch.object(self.client, '_send_ws_message', return_value=False):
+            self.assertFalse(self.client.on_ws_tick())
+        for _ in range(4):
+            self.now += 2.5
+            self.assertTrue(self.client.on_ws_tick())
+            self.target(Rev=2, AnchorMs=45000, EchoReportSeq=self.body['seq'])
+        self.assertEqual(1, self.body['appliedRev'])
+        self.assertEqual([], self.mpv.commands)
+        self.target(Rev=3, AnchorMs=180000, AcceptedSeq=pending)
+        self.assertEqual(3, self.body['appliedRev'])
+
+    def test_failed_stop_does_not_unpause_playback_held_by_room(self):
+        self.bind(paused=False)
+        self.target(Rev=2, Intent='play', Hold='buffering')
+        with mock.patch.object(self.client, '_send_ws_message', return_value=False):
+            self.assertFalse(self.client.on_stop())
+        self.client.pump()
+        self.assertEqual('idle', self.client.mode)
+        self.assertTrue(self.mpv.paused)
+
+    def test_failed_select_send_preserves_new_personal_media(self):
+        self.bind(primary=True)
+        self.mpv.media_title = 'ep2.mkv'
+        with mock.patch.object(self.client, '_send_ws_message', return_value=False):
+            self.assertFalse(self.client.on_item_changed('ep2', 'ms2', self.mpv.snapshot()))
+        self.assertEqual('idle', self.client.mode)
+        self.assertEqual(('ep2', 'ms2'), (self.client.item_id, self.client.media_source_id))
+        self.assertEqual([], self.mpv.commands)
 
     def test_pause_and_rapid_toggle_have_distinct_ordered_intents(self):
         self.bind()

@@ -23,6 +23,7 @@ MSG_TARGET = PREFIX + 'Target'
 MSG_REVOKE = PREFIX + 'Revoke'
 INBOUND = {name.casefold() for name in (MSG_INVITE, MSG_TARGET, MSG_REVOKE)}
 PERIOD = 2.5
+BIND_TIMEOUT = 30.0
 LEASE = 10.0
 SEEK_TRIGGER_MS = 350
 LANDING_MS = 1250
@@ -163,7 +164,7 @@ class _Binding:
     room: str
     invite: str
     primary: bool
-    expires: float = math.inf
+    expires: float
     epoch: str = ''
     seq: int = 0
     applied: int = 0
@@ -304,7 +305,14 @@ class EwtRealtimeSyncClient:
                 return False
             fields.setdefault('playbackId', self._playback)
             data = dict(action=action, baseRev=b.target.rev, mediaRev=b.target.media_rev, **fields)
-        return self._out(MSG_INTENT, data, b)
+        sent = self._out(MSG_INTENT, data, b)
+        if not sent and action != 'stop':
+            # Report echoes cannot acknowledge a lost intent. Stop callers
+            # already release with their own playback cleanup rules.
+            with self._lock:
+                if self._binding is b:
+                    self._release()
+        return sent
 
     def _release(self, pause=False, stopped=False):
         b = self._binding
@@ -401,7 +409,7 @@ class EwtRealtimeSyncClient:
                 if b and (room, invite) == (b.room, b.invite):
                     return True
                 self._release()
-                self._binding = _Binding(room, invite, d.get('isprimary') is True)
+                self._binding = _Binding(room, invite, d.get('isprimary') is True, expires=now + BIND_TIMEOUT)
             elif not b or (room, invite) != (b.room, b.invite):
                 return False
             elif kind == MSG_REVOKE.casefold():
