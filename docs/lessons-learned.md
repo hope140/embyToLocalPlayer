@@ -32,6 +32,11 @@
 - 验证：`RemoteControlClient` 的 `seek_threshold` 逻辑和
   `test_normal_progress_does_not_look_like_a_seek`。
 
+- 房间正在播放且等待缓冲时，本端若仍在填充缓存，应继续报告实际状态，避免自动定位或暂停。
+  恢复后要区分迟到的等待消息与服务端收到恢复报告后仍然要求等待的情况。
+  验证见 `test_local_cache_wait_reports_recovery_without_seeking_or_pausing_itself`
+  和 `test_recovered_player_waits_for_peer_only_after_its_recovery_echo`。
+
 ## 4. 本地 HTTP 接口保持窄边界
 
 - 结论：默认回环监听；非回环需要至少 32 字符 token；POST 使用精确路由和

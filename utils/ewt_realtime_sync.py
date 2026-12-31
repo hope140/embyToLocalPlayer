@@ -111,6 +111,10 @@ class _Goal:
     def paused(self):
         return self.intent == 'pause' or bool(self.hold)
 
+    @property
+    def buffer_hold(self):
+        return self.intent == 'play' and self.hold == 'buffering'
+
     @classmethod
     def parse(cls, data, now):
         if not all(_number(data.get(k)) for k in ('rev', 'mediarev', 'anchorms', 'anchorserverms')):
@@ -171,6 +175,7 @@ class _Binding:
     held_playback: str = ''
     offset: float = None
     last_echo: int = 0
+    buffered_seq: int = 0
     sent: dict = field(default_factory=dict)
     last_report: float = -math.inf
     phase: str = 'idle'
@@ -253,6 +258,8 @@ class EwtRealtimeSyncClient:
                         b.pending_intent = b.seq
                     else:
                         b.last_report = self._clock()
+                        if data.get('buffering'):
+                            b.buffered_seq = b.seq
                         b.sent[b.seq] = b.last_report
                         while len(b.sent) > 32:
                             del b.sent[next(iter(b.sent))]
@@ -536,12 +543,12 @@ class EwtRealtimeSyncClient:
                     if b.phase != 'ready':
                         self._dirty.set()
                     return False
-                if goal.rev != b.applied or b.operation:
-                    self._dirty.set()
-                    return False
                 buffer_change = not prev or s.buffering != prev.buffering
-                if buffer_change:
+                pending = goal.rev != b.applied or b.operation is not None
+                if pending or buffer_change:
                     self._dirty.set()
+                if pending and not (buffer_change and goal.buffer_hold):
+                    return False
             if buffer_change:
                 return self._report(b)
             return self._local_change(b, goal, prev, s)
@@ -650,6 +657,11 @@ class EwtRealtimeSyncClient:
             if self._clock() - goal.received >= MAX_LOAD:
                 return self._fail(b, goal, 'media_unavailable')
             return False
+        # The room hold pauses the healthy peer, not the player filling its cache.
+        # Keep reporting until EWT has seen recovery, even on a delayed connection.
+        if (goal.buffer_hold and
+                (s.buffering or (b.buffered_seq and b.last_echo <= b.buffered_seq))):
+            return self._progress(b, goal, s, 'ready')
         if stable:
             # A user action may have landed after the last poll but before
             # this clock update. Never steer back over that action.
@@ -671,6 +683,9 @@ class EwtRealtimeSyncClient:
                 operations = operations[operations.index(pending.kind) + 1:]
 
         for kind in operations:
+            # A seek itself can start a cache wait before the next native write.
+            if goal.buffer_hold and s.buffering:
+                return self._progress(b, goal, s, 'ready')
             if kind == 'seek':
                 value = goal.projected(self._clock(), b.offset)
                 if abs(s.ms - value) < SEEK_TRIGGER_MS:
@@ -723,7 +738,7 @@ class EwtRealtimeSyncClient:
         with self._lock:
             if not self._current(b, goal):
                 return False
-            changed = b.phase != phase
+            changed = b.phase != phase or not b.sample or b.sample.buffering != s.buffering
             b.sample, b.phase = s, phase
         return self._report(b) if changed else True
 

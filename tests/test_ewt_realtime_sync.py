@@ -205,6 +205,59 @@ class EwtRealtimeSyncTests(unittest.TestCase):
         self.assertFalse(self.body['buffering'])
         self.assertNotIn(MSG_INTENT, [k for k, _ in self.sent])
 
+    def test_local_cache_wait_reports_recovery_without_seeking_or_pausing_itself(self):
+        self.bind(paused=False)
+        self.observe(buffering=True)
+        self.assertTrue(self.body['buffering'])
+        self.target(Rev=2, Intent='play', Hold='buffering', AnchorMs=118000)
+        self.target(Rev=2, Intent='play', Hold='buffering', AnchorMs=118000)
+        self.assertEqual([], self.mpv.commands)
+        self.assertEqual(1, self.body['appliedRev'])
+        self.observe(.5, buffering=False)
+        self.assertFalse(self.body['buffering'])
+        self.client.pump()
+        self.assertEqual([], self.mpv.commands)
+        self.target(Rev=3, Intent='play', AnchorMs=120000, AnchorServerMs=5700)
+        self.assertEqual(3, self.body['appliedRev'])
+        self.assertFalse(self.mpv.paused)
+        self.assertEqual([], self.seek_calls())
+
+    def test_recovered_player_waits_for_peer_only_after_its_recovery_echo(self):
+        self.bind(paused=False)
+        self.observe(buffering=True)
+        wait = self.body['seq']
+        goal = dict(Rev=2, Intent='play', Hold='buffering')
+        self.target(**goal)
+        self.observe(buffering=False)
+        recovered = self.body['seq']
+        self.target(EchoReportSeq=wait, **goal)
+        self.assertEqual([], self.mpv.commands)
+        self.target(EchoReportSeq=recovered, **goal)
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual(2, self.body['appliedRev'])
+
+    def test_hold_seek_that_starts_buffering_does_not_chain_a_pause(self):
+        self.bind(paused=False)
+
+        def seek(player, seconds, **_):
+            player.position = seconds
+            player.buffering = True
+            return True
+
+        with mock.patch('utils.ewt_realtime_sync.mpv_seek', side_effect=seek) as native_seek:
+            self.target(Rev=2, Intent='play', Hold='buffering', AnchorMs=117000)
+            native_seek.assert_called_once()
+        self.assertTrue(self.body['buffering'])
+        self.assertFalse(self.mpv.paused)
+        self.assertEqual(1, self.body['appliedRev'])
+
+    def test_explicit_pause_still_applies_while_local_cache_is_waiting(self):
+        self.bind(paused=False)
+        self.observe(buffering=True)
+        self.target(Rev=2, Intent='pause', Hold='buffering', AnchorMs=120000)
+        self.assertTrue(self.mpv.paused)
+        self.assertEqual(2, self.body['appliedRev'])
+
     def test_pause_during_buffer_wait_is_not_automatically_undone(self):
         self.bind(paused=False)
         self.target(Rev=2, Intent='play', Hold='buffering')
